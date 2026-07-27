@@ -6,7 +6,7 @@ Official PyTorch & CUDA implementation for **2D Gaussian-Hermite Splatting (2DGH
 
 ---
 
-## 📌 Overview
+## Overview
 
 Standard 2D Gaussian Splatting (2DGS) models scenes using 2D flat disk primitives with standard radially-symmetric Gaussian decay:
 $$\alpha_{\text{2DGS}}(u, v) = o \cdot \exp\left(-\frac{u^2 + v^2}{2}\right)$$
@@ -33,7 +33,7 @@ While 2DGS offers fast rendering and geometrically accurate surface alignment, i
 
 ---
 
-## ⚙️ Installation & Setup Instructions
+## Installation & Setup Instructions
 
 ### Prerequisites
 - Linux with NVIDIA GPU (CUDA 11.8+ or 12.x supported)
@@ -60,7 +60,7 @@ pip install submodules/diff-surfel-rasterization
 
 ---
 
-## 🚀 Quickstart & Usage
+## Quickstart & Usage
 
 ### 1. Training a Scene
 To train a model on COLMAP datasets or Synthetic NeRF scenes:
@@ -86,7 +86,7 @@ python render.py -s <path_to_dataset> -m output/2dgh_experiment --unbounded --me
 
 ---
 
-## ⚠️ Known Issues & Implementation Instability
+## Known Issues & Implementation Instability
 
 Through empirical evaluation of the 2DGH training trajectory, we identified **three primary instability issues** during high-rank Hermite optimization. For a detailed mathematical diagnosis and proposed fixes, see [list_of_issues.md](list_of_issues.md).
 
@@ -118,9 +118,7 @@ Through empirical evaluation of the 2DGH training trajectory, we identified **th
 
 ---
 
-## 📚 Citations & Acknowledgements
-
-If you use 2DGH or 2DGS in your research, please cite the following works:
+## Citations & Acknowledgements
 
 ```bibtex
 @article{2dgh2024,
