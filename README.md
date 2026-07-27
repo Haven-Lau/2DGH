@@ -1,6 +1,6 @@
 # 2DGH: 2D Gaussian-Hermite Splatting
 
-Official PyTorch & CUDA implementation for **2D Gaussian-Hermite Splatting (2DGH)**, built on top of [2D Gaussian Splatting (2DGS)](https://github.com/hbb1/2d-gaussian-splatting).
+Unofficial PyTorch & CUDA implementation for **2D Gaussian-Hermite Splatting (2DGH)**, built on top of [2D Gaussian Splatting (2DGS)](https://github.com/hbb1/2d-gaussian-splatting).
 
 [Paper (arXiv:2408.16982)](https://arxiv.org/abs/2408.16982) | [List of Known Issues](list_of_issues.md) | [Base 2DGS Repo](https://github.com/hbb1/2d-gaussian-splatting)
 
