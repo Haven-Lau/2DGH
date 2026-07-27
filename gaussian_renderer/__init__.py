@@ -47,6 +47,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         campos=viewpoint_camera.camera_center,
         prefiltered=False,
         debug=False,
+        hermite_u=pc.get_hermite_u,
+        hermite_v=pc.get_hermite_v,
+        active_hermite_rank=pc.active_hermite_rank,
         # pipe.debug
     )
 
@@ -102,7 +105,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         opacities = opacity,
         scales = scales,
         rotations = rotations,
-        cov3D_precomp = cov3D_precomp
+        cov3D_precomp = cov3D_precomp,
+        hermite_u = pc.get_hermite_u,
+        hermite_v = pc.get_hermite_v,
     )
     
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.

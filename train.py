@@ -35,8 +35,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     scene = Scene(dataset, gaussians)
     gaussians.training_setup(opt)
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint)
-        gaussians.restore(model_params, opt)
+        if checkpoint.endswith(".ply"):
+            gaussians.load_ply(checkpoint)
+            import re
+            match = re.search(r'iteration_(\d+)', checkpoint)
+            if match:
+                first_iter = int(match.group(1))
+            else:
+                first_iter = 15000
+            if first_iter >= opt.start_hermite_iter:
+                gaussians.active_hermite_rank = min(opt.max_hermite_rank, (first_iter - opt.start_hermite_iter) // opt.hermite_rank_interval)
+                gaussians.activate_hermite_lr(opt.hermite_lr)
+            print(f"Loaded PLY checkpoint from {checkpoint}, resuming from iteration {first_iter} (active_hermite_rank={gaussians.active_hermite_rank})")
+        else:
+            (model_params, first_iter) = torch.load(checkpoint)
+            gaussians.restore(model_params, opt)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -61,6 +74,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
 
+        # At iteration 15000: switch to 2DGH mode and activate Hermite optimization
+        if iteration == opt.start_hermite_iter:
+            gaussians.active_hermite_rank = 0
+            gaussians.activate_hermite_lr(opt.hermite_lr)
+
+        # Coarse-to-fine Hermite rank schedule
+        if iteration > opt.start_hermite_iter and (iteration - opt.start_hermite_iter) % opt.hermite_rank_interval == 0:
+            gaussians.oneupHermiteRank()
+
         # Pick a random Camera
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
@@ -84,8 +106,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         normal_loss = lambda_normal * (normal_error).mean()
         dist_loss = lambda_dist * (rend_dist).mean()
 
+        # Hermite coefficient regularization post-15k to prevent scale stretching & high-order artifacts
+        hermite_loss = 0.0
+        if iteration >= opt.start_hermite_iter and gaussians.active_hermite_rank >= 0:
+            h_u = gaussians.get_hermite_u[:, 1:gaussians.active_hermite_rank + 1]
+            h_v = gaussians.get_hermite_v[:, 1:gaussians.active_hermite_rank + 1]
+            if h_u.shape[1] > 0:
+                # Per-rank quadratic weighting: higher ranks get stronger regularization
+                # because raw Hermite polynomials grow as O(2^n)
+                rank_weights = torch.arange(1, h_u.shape[1] + 1, device='cuda', dtype=torch.float32) ** 2
+                hermite_loss = 1e-3 * (torch.mean(h_u ** 2 * rank_weights) + torch.mean(h_v ** 2 * rank_weights))
+
         # loss
-        total_loss = loss + dist_loss + normal_loss
+        total_loss = loss + dist_loss + normal_loss + hermite_loss
         
         total_loss.backward()
 
@@ -135,7 +168,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     gaussians.reset_opacity()
 
             # Optimizer step
+            if iteration % 100 == 0 and gaussians.active_hermite_rank > 0:
+                h_grad = gaussians._hermite_u.grad
+                if h_grad is not None:
+                    print(f"\n[ITER {iteration}] Hermite_U rank 1 grad mean abs: {h_grad[:, 1].abs().mean().item():.8f}, max: {h_grad[:, 1].abs().max().item():.8f}")
+                    print(f"[ITER {iteration}] Hermite_U rank 1 weight mean abs: {gaussians._hermite_u[:, 1].abs().mean().item():.8f}")
+                else:
+                    print(f"\n[ITER {iteration}] Hermite_U has NO gradients!")
+
             if iteration < opt.iterations:
+                # Clip Hermite gradient norm to prevent isolated spikes from destabilizing
+                if gaussians.active_hermite_rank > 0:
+                    for p in [gaussians._hermite_u, gaussians._hermite_v]:
+                        if p.grad is not None:
+                            torch.nn.utils.clip_grad_norm_([p], max_norm=1.0)
+
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
@@ -208,8 +255,17 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                 l1_test = 0.0
                 psnr_test = 0.0
                 for idx, viewpoint in enumerate(config['cameras']):
+                    # Render with Hermites ON
                     render_pkg = renderFunc(viewpoint, scene.gaussians, *renderArgs)
                     image = torch.clamp(render_pkg["render"], 0.0, 1.0).to("cuda")
+                    
+                    # Render with Hermites OFF (Base 2DGS)
+                    original_rank = scene.gaussians.active_hermite_rank
+                    scene.gaussians.active_hermite_rank = -1
+                    render_pkg_base = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+                    image_base = torch.clamp(render_pkg_base["render"], 0.0, 1.0).to("cuda")
+                    scene.gaussians.active_hermite_rank = original_rank
+
                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
                     if tb_writer and (idx < 5):
                         from utils.general_utils import colormap
@@ -218,7 +274,8 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                         depth = depth / norm
                         depth = colormap(depth.cpu().numpy()[0], cmap='turbo')
                         tb_writer.add_images(config['name'] + "_view_{}/depth".format(viewpoint.image_name), depth[None], global_step=iteration)
-                        tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
+                        tb_writer.add_images(config['name'] + "_view_{}/render_2DGH".format(viewpoint.image_name), image[None], global_step=iteration)
+                        tb_writer.add_images(config['name'] + "_view_{}/render_base_2DGS".format(viewpoint.image_name), image_base[None], global_step=iteration)
 
                         try:
                             rend_alpha = render_pkg['rend_alpha']

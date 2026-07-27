@@ -8,6 +8,8 @@ data
 # submodules
 **__pycache__**
 *.png
+!assets/*.png
+!assets/**/*.png
 *.out
 eval
 *.npz

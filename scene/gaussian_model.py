@@ -44,12 +44,16 @@ class GaussianModel:
     def __init__(self, sh_degree : int):
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree  
+        self.active_hermite_rank = -1
+        self.max_hermite_rank = 9
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
         self._features_rest = torch.empty(0)
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
+        self._hermite_u = torch.empty(0)
+        self._hermite_v = torch.empty(0)
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
@@ -67,6 +71,10 @@ class GaussianModel:
             self._scaling,
             self._rotation,
             self._opacity,
+            self._hermite_u,
+            self._hermite_v,
+            self.active_hermite_rank,
+            self.max_hermite_rank,
             self.max_radii2D,
             self.xyz_gradient_accum,
             self.denom,
@@ -82,6 +90,10 @@ class GaussianModel:
         self._scaling, 
         self._rotation, 
         self._opacity,
+        self._hermite_u,
+        self._hermite_v,
+        self.active_hermite_rank,
+        self.max_hermite_rank,
         self.max_radii2D, 
         xyz_gradient_accum, 
         denom,
@@ -113,6 +125,14 @@ class GaussianModel:
     @property
     def get_opacity(self):
         return self.opacity_activation(self._opacity)
+
+    @property
+    def get_hermite_u(self):
+        return self._hermite_u
+
+    @property
+    def get_hermite_v(self):
+        return self._hermite_v
     
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_xyz, self.get_scaling, scaling_modifier, self._rotation)
@@ -120,6 +140,15 @@ class GaussianModel:
     def oneupSHdegree(self):
         if self.active_sh_degree < self.max_sh_degree:
             self.active_sh_degree += 1
+
+    def oneupHermiteRank(self):
+        if self.active_hermite_rank < self.max_hermite_rank:
+            self.active_hermite_rank += 1
+
+    def activate_hermite_lr(self, hermite_lr):
+        for group in self.optimizer.param_groups:
+            if group["name"] in ("hermite_u", "hermite_v"):
+                group["lr"] = hermite_lr
 
     def create_from_pcd(self, pcd : BasicPointCloud, spatial_lr_scale : float):
         self.spatial_lr_scale = spatial_lr_scale
@@ -137,12 +166,19 @@ class GaussianModel:
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
 
+        hermite_u = torch.zeros((fused_point_cloud.shape[0], 10), device="cuda")
+        hermite_u[:, 0] = 1.0
+        hermite_v = torch.zeros((fused_point_cloud.shape[0], 10), device="cuda")
+        hermite_v[:, 0] = 1.0
+
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(features[:,:,1:].transpose(1, 2).contiguous().requires_grad_(True))
         self._scaling = nn.Parameter(scales.requires_grad_(True))
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
+        self._hermite_u = nn.Parameter(hermite_u.requires_grad_(True))
+        self._hermite_v = nn.Parameter(hermite_v.requires_grad_(True))
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
     def training_setup(self, training_args):
@@ -156,7 +192,9 @@ class GaussianModel:
             {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
-            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
+            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
+            {'params': [self._hermite_u], 'lr': 0.0, "name": "hermite_u"},
+            {'params': [self._hermite_v], 'lr': 0.0, "name": "hermite_v"}
         ]
 
         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
@@ -185,6 +223,10 @@ class GaussianModel:
             l.append('scale_{}'.format(i))
         for i in range(self._rotation.shape[1]):
             l.append('rot_{}'.format(i))
+        for i in range(10):
+            l.append('hermite_u_{}'.format(i))
+        for i in range(10):
+            l.append('hermite_v_{}'.format(i))
         return l
 
     def save_ply(self, path):
@@ -197,11 +239,13 @@ class GaussianModel:
         opacities = self._opacity.detach().cpu().numpy()
         scale = self._scaling.detach().cpu().numpy()
         rotation = self._rotation.detach().cpu().numpy()
+        hermite_u = self._hermite_u.detach().cpu().numpy()
+        hermite_v = self._hermite_v.detach().cpu().numpy()
 
         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
 
         elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, hermite_u, hermite_v), axis=1)
         elements[:] = list(map(tuple, attributes))
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
@@ -245,12 +289,31 @@ class GaussianModel:
         for idx, attr_name in enumerate(rot_names):
             rots[:, idx] = np.asarray(plydata.elements[0][attr_name])
 
+        hermite_u_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("hermite_u_")]
+        if len(hermite_u_names) == 10:
+            hermite_u_names = sorted(hermite_u_names, key = lambda x: int(x.split('_')[-1]))
+            hermite_u = np.zeros((xyz.shape[0], 10))
+            for idx, attr_name in enumerate(hermite_u_names):
+                hermite_u[:, idx] = np.asarray(plydata.elements[0][attr_name])
+            hermite_v_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("hermite_v_")]
+            hermite_v_names = sorted(hermite_v_names, key = lambda x: int(x.split('_')[-1]))
+            hermite_v = np.zeros((xyz.shape[0], 10))
+            for idx, attr_name in enumerate(hermite_v_names):
+                hermite_v[:, idx] = np.asarray(plydata.elements[0][attr_name])
+        else:
+            hermite_u = np.zeros((xyz.shape[0], 10))
+            hermite_u[:, 0] = 1.0
+            hermite_v = np.zeros((xyz.shape[0], 10))
+            hermite_v[:, 0] = 1.0
+
         self._xyz = nn.Parameter(torch.tensor(xyz, dtype=torch.float, device="cuda").requires_grad_(True))
         self._features_dc = nn.Parameter(torch.tensor(features_dc, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(torch.tensor(features_extra, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
+        self._hermite_u = nn.Parameter(torch.tensor(hermite_u, dtype=torch.float, device="cuda").requires_grad_(True))
+        self._hermite_v = nn.Parameter(torch.tensor(hermite_v, dtype=torch.float, device="cuda").requires_grad_(True))
 
         self.active_sh_degree = self.max_sh_degree
 
@@ -297,6 +360,8 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+        self._hermite_u = optimizable_tensors["hermite_u"]
+        self._hermite_v = optimizable_tensors["hermite_v"]
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
@@ -325,13 +390,15 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_hermite_u, new_hermite_v):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
         "opacity": new_opacities,
         "scaling" : new_scaling,
-        "rotation" : new_rotation}
+        "rotation" : new_rotation,
+        "hermite_u": new_hermite_u,
+        "hermite_v": new_hermite_v}
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]
@@ -340,6 +407,8 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+        self._hermite_u = optimizable_tensors["hermite_u"]
+        self._hermite_v = optimizable_tensors["hermite_v"]
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -365,8 +434,10 @@ class GaussianModel:
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
+        new_hermite_u = self._hermite_u[selected_pts_mask].repeat(N, 1)
+        new_hermite_v = self._hermite_v[selected_pts_mask].repeat(N, 1)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_hermite_u, new_hermite_v)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
@@ -383,8 +454,10 @@ class GaussianModel:
         new_opacities = self._opacity[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
+        new_hermite_u = self._hermite_u[selected_pts_mask]
+        new_hermite_v = self._hermite_v[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_hermite_u, new_hermite_v)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom
