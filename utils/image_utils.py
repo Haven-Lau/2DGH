@@ -59,3 +59,26 @@ def render_net_image(render_pkg, render_items, render_mode, camera):
     if net_image.shape[0]==1:
         net_image = colormap(net_image)
     return net_image
+
+def apply_sharpening(image_tensor, factor=1.0):
+    """
+    Applies sharpening filter to an image tensor of shape [C, H, W] or [B, C, H, W] in [0, 1] range.
+    """
+    if factor <= 0.0:
+        return image_tensor
+
+    is_3d = (image_tensor.dim() == 3)
+    img = image_tensor.unsqueeze(0) if is_3d else image_tensor
+    channels = img.shape[1]
+
+    kernel = torch.tensor([
+        [0.0, -factor, 0.0],
+        [-factor, 1.0 + 4.0 * factor, -factor],
+        [0.0, -factor, 0.0]
+    ], dtype=torch.float32, device=img.device).view(1, 1, 3, 3)
+    kernel = kernel.repeat(channels, 1, 1, 1)
+
+    sharpened = F.conv2d(img, kernel, padding=1, groups=channels)
+    sharpened = torch.clamp(sharpened, 0.0, 1.0)
+
+    return sharpened.squeeze(0) if is_3d else sharpened

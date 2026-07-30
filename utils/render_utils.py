@@ -167,16 +167,134 @@ def generate_ellipse_path(poses: np.ndarray,
   ind_up = np.argmax(np.abs(avg_up))
   up = np.eye(3)[ind_up] * np.sign(avg_up[ind_up])
 
+def generate_ellipse_path_2loops(poses: np.ndarray,
+                                n_frames: int = 720,
+                                z_variation: float = 0.,
+                                z_phase: float = 0.) -> np.ndarray:
+  """Generate a 2-loop elliptical render path with 2x zoom on the 2nd loop."""
+  center = focus_point_fn(poses)
+  offset = np.array([center[0], center[1], 0])
+
+  sc = np.percentile(np.abs(poses[:, :3, 3] - offset), 90, axis=0)
+  low = -sc + offset
+  high = sc + offset
+  z_low = np.percentile((poses[:, :3, 3]), 10, axis=0)
+  z_high = np.percentile((poses[:, :3, 3]), 90, axis=0)
+
+  def get_positions(theta, zoom):
+    pos_orig = np.stack([
+        low[0] + (high - low)[0] * (np.cos(theta) * .5 + .5),
+        low[1] + (high - low)[1] * (np.sin(theta) * .5 + .5),
+        z_variation * (z_low[2] + (z_high - z_low)[2] *
+                       (np.cos(theta + 2 * np.pi * z_phase) * .5 + .5)),
+    ], -1)
+    return center + (pos_orig - center) * zoom
+
+  theta = np.linspace(0, 4. * np.pi, n_frames + 1, endpoint=True)[:-1]
+  t_ratio = np.linspace(0, 1, n_frames)
+  # Loop 1 (0 to 0.5): zoom=1.0. Loop 2 (0.5 to 1.0): zoom smoothly scales down from 1.0 to 0.5 (2x zoom in)
+  zoom = np.where(t_ratio < 0.5, 1.0, 1.0 - 0.5 * ((t_ratio - 0.5) / 0.5))
+
+  positions = np.stack([get_positions(t, z) for t, z in zip(theta, zoom)])
+
+  avg_up = poses[:, :3, 1].mean(0)
+  avg_up = avg_up / np.linalg.norm(avg_up)
+  ind_up = np.argmax(np.abs(avg_up))
+  up = np.eye(3)[ind_up] * np.sign(avg_up[ind_up])
+
   return np.stack([viewmatrix(p - center, up, p) for p in positions])
 
+def generate_orbit_12frames(poses: np.ndarray,
+                            elevations_deg: List[float] = [0.0, 30.0, 60.0],
+                            azimuths_deg: List[float] = [0.0, 90.0, 180.0, 270.0],
+                            zoom: float = 1.0):
+  """Generate discrete orbit camera poses across specified elevations and azimuths."""
+  center = focus_point_fn(poses)
+  offset = np.array([center[0], center[1], 0])
 
-def generate_path(viewpoint_cameras, n_frames=480):
+  sc = np.percentile(np.abs(poses[:, :3, 3] - offset), 90, axis=0)
+  rad = np.linalg.norm(sc[:2]) / zoom
+
+  avg_up = poses[:, :3, 1].mean(0)
+  avg_up = avg_up / np.linalg.norm(avg_up)
+  ind_up = np.argmax(np.abs(avg_up))
+  up = np.eye(3)[ind_up] * np.sign(avg_up[ind_up])
+
+  u_idx = (ind_up + 1) % 3
+  v_idx = (ind_up + 2) % 3
+  u_axis = np.eye(3)[u_idx]
+  v_axis = np.eye(3)[v_idx]
+
+  new_poses = []
+  meta_info = []
+
+  for elev in elevations_deg:
+    phi = np.radians(elev)
+    for az in azimuths_deg:
+      theta = np.radians(az)
+      p_rel = rad * (np.cos(phi) * np.cos(theta) * u_axis +
+                     np.cos(phi) * np.sin(theta) * v_axis +
+                     np.sin(phi) * up)
+      p = center + p_rel
+      pose_mat = viewmatrix(p - center, up, p)
+      new_poses.append(pose_mat)
+      meta_info.append({"elev": round(float(elev), 2), "az": round(float(az), 2)})
+
+  return np.stack(new_poses), meta_info
+
+
+def generate_spiral_orbit_path(poses: np.ndarray,
+                               min_elev: float = 0.0,
+                               max_elev: float = 60.0,
+                               revolutions: float = 2.0,
+                               n_frames: int = 300,
+                               zoom: float = 1.0):
+  """Generate a smooth spiral orbit path panning up from min_elev to max_elev."""
+  center = focus_point_fn(poses)
+  offset = np.array([center[0], center[1], 0])
+
+  sc = np.percentile(np.abs(poses[:, :3, 3] - offset), 90, axis=0)
+  rad = np.linalg.norm(sc[:2]) / zoom
+
+  avg_up = poses[:, :3, 1].mean(0)
+  avg_up = avg_up / np.linalg.norm(avg_up)
+  ind_up = np.argmax(np.abs(avg_up))
+  up = np.eye(3)[ind_up] * np.sign(avg_up[ind_up])
+
+  u_idx = (ind_up + 1) % 3
+  v_idx = (ind_up + 2) % 3
+  u_axis = np.eye(3)[u_idx]
+  v_axis = np.eye(3)[v_idx]
+
+  t_vals = np.linspace(0.0, 1.0, n_frames, endpoint=True)
+  new_poses = []
+  meta_info = []
+
+  for i, t in enumerate(t_vals):
+    az_deg = (360.0 * revolutions * t) % 360.0
+    elev_deg = min_elev + (max_elev - min_elev) * t
+
+    theta = np.radians(360.0 * revolutions * t)
+    phi = np.radians(elev_deg)
+
+    p_rel = rad * (np.cos(phi) * np.cos(theta) * u_axis +
+                   np.cos(phi) * np.sin(theta) * v_axis +
+                   np.sin(phi) * up)
+    p = center + p_rel
+    pose_mat = viewmatrix(p - center, up, p)
+    new_poses.append(pose_mat)
+    meta_info.append({"elev": round(float(elev_deg), 2), "az": round(float(az_deg), 2), "frame": i})
+
+  return np.stack(new_poses), meta_info
+
+
+def generate_path(viewpoint_cameras, n_frames=720, target_res=2000):
   c2ws = np.array([np.linalg.inv(np.asarray((cam.world_view_transform.T).cpu().numpy())) for cam in viewpoint_cameras])
   pose = c2ws[:,:3,:] @ np.diag([1, -1, -1, 1])
   pose_recenter, colmap_to_world_transform = transform_poses_pca(pose)
 
   # generate new poses
-  new_poses = generate_ellipse_path(poses=pose_recenter, n_frames=n_frames)
+  new_poses = generate_ellipse_path_2loops(poses=pose_recenter, n_frames=n_frames)
   # warp back to orignal scale
   new_poses = np.linalg.inv(colmap_to_world_transform) @ pad_poses(new_poses)
 
@@ -184,8 +302,12 @@ def generate_path(viewpoint_cameras, n_frames=480):
   for c2w in new_poses:
       c2w = c2w @ np.diag([1, -1, -1, 1])
       cam = copy.deepcopy(viewpoint_cameras[0])
-      cam.image_height = int(cam.image_height / 2) * 2
-      cam.image_width = int(cam.image_width / 2) * 2
+      if target_res > 0:
+          cam.image_height = target_res
+          cam.image_width = target_res
+      else:
+          cam.image_height = int(cam.image_height / 2) * 2
+          cam.image_width = int(cam.image_width / 2) * 2
       cam.world_view_transform = torch.from_numpy(np.linalg.inv(c2w).T).float().cuda()
       cam.full_proj_transform = (cam.world_view_transform.unsqueeze(0).bmm(cam.projection_matrix.unsqueeze(0))).squeeze(0)
       cam.camera_center = cam.world_view_transform.inverse()[3, :3]
@@ -200,7 +322,7 @@ def load_img(pth: str) -> np.ndarray:
   return image
 
 
-def create_videos(base_dir, input_dir, out_name, num_frames=480):
+def create_videos(base_dir, input_dir, out_name, num_frames=480, tags=['color']):
   """Creates videos out of the images saved to disk."""
   # Last two parts of checkpoint path are experiment name and scene name.
   video_prefix = f'{out_name}'
@@ -211,14 +333,10 @@ def create_videos(base_dir, input_dir, out_name, num_frames=480):
   os.makedirs(base_dir, exist_ok=True)
   render_dist_curve_fn = np.log
   
-  # Load one example frame to get image shape and depth range.
-  depth_file = os.path.join(input_dir, 'vis', f'depth_{idx_to_str(0)}.tiff')
-  depth_frame = load_img(depth_file)
+  # Get shape from first image
+  file0 = os.path.join(input_dir, 'renders', f'{idx_to_str(0)}.jpg')
+  depth_frame = load_img(file0)
   shape = depth_frame.shape
-  p = 3
-  distance_limits = np.percentile(depth_frame.flatten(), [p, 100 - p])
-  lo, hi = [render_dist_curve_fn(x) for x in distance_limits]
-  print(f'Video shape is {shape[:2]}')
 
   video_kwargs = {
       'shape': shape[:2],
@@ -227,12 +345,12 @@ def create_videos(base_dir, input_dir, out_name, num_frames=480):
       'crf': 18,
   }
   
-  for k in ['depth', 'normal', 'color']:
+  for k in tags:
     video_file = os.path.join(base_dir, f'{video_prefix}_{k}.mp4')
     input_format = 'gray' if k == 'alpha' else 'rgb'
     
 
-    file_ext = 'png' if k in ['color', 'normal'] else 'tiff'
+    file_ext = 'jpg' if k in ['color', 'normal'] else 'tiff'
     idx = 0
 
     if k == 'color':
@@ -268,11 +386,12 @@ def create_videos(base_dir, input_dir, out_name, num_frames=480):
         idx += 1
 
 def save_img_u8(img, pth):
-  """Save an image (probably RGB) in [0, 1] to disk as a uint8 PNG."""
+  """Save an image to disk as JPG or PNG."""
+  fmt = 'JPEG' if pth.endswith('.jpg') or pth.endswith('.jpeg') else 'PNG'
   with open(pth, 'wb') as f:
     Image.fromarray(
         (np.clip(np.nan_to_num(img), 0., 1.) * 255.).astype(np.uint8)).save(
-            f, 'PNG')
+            f, fmt, quality=95)
 
 
 def save_img_f32(depthmap, pth):

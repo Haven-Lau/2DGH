@@ -1,0 +1,121 @@
+[
+  {
+    "fitness": 24.869126617908478,
+    "avg_ssim_sub": 0.9716747999191284,
+    "avg_prims_sub": 54.5,
+    "avg_iter200_ssim": 0.9451646625995636,
+    "config": {
+      "lr_pos_means": 0.0195,
+      "lr_pos_scales": 0.02698,
+      "lr_neg_offsets": 0.03676,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.02,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1699
+    }
+  },
+  {
+    "fitness": 22.041177713871008,
+    "avg_ssim_sub": 0.9719012975692749,
+    "avg_prims_sub": 56.4,
+    "avg_iter200_ssim": 0.9451047956943512,
+    "config": {
+      "lr_pos_means": 0.0195,
+      "lr_pos_scales": 0.03007,
+      "lr_neg_offsets": 0.03676,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.02,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1699
+    }
+  },
+  {
+    "fitness": 20.936408710479725,
+    "avg_ssim_sub": 0.9728046894073487,
+    "avg_prims_sub": 57.2,
+    "avg_iter200_ssim": 0.9455939769744873,
+    "config": {
+      "lr_pos_means": 0.0195,
+      "lr_pos_scales": 0.03004,
+      "lr_neg_offsets": 0.03676,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.02,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1699
+    }
+  },
+  {
+    "fitness": 18.694051420688623,
+    "avg_ssim_sub": 0.9718574106693267,
+    "avg_prims_sub": 58.6,
+    "avg_iter200_ssim": 0.9408310353755951,
+    "config": {
+      "lr_pos_means": 0.0195,
+      "lr_pos_scales": 0.03004,
+      "lr_neg_offsets": 0.03676,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.02,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1326
+    }
+  },
+  {
+    "fitness": 12.679625844955439,
+    "avg_ssim_sub": 0.9717190384864807,
+    "avg_prims_sub": 62.6,
+    "avg_iter200_ssim": 0.9407721996307373,
+    "config": {
+      "lr_pos_means": 0.015,
+      "lr_pos_scales": 0.03004,
+      "lr_neg_offsets": 0.03676,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.02,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1326
+    }
+  },
+  {
+    "fitness": 12.270093786716473,
+    "avg_ssim_sub": 0.9707932353019715,
+    "avg_prims_sub": 62.8,
+    "avg_iter200_ssim": 0.9390770256519317,
+    "config": {
+      "lr_pos_means": 0.015,
+      "lr_pos_scales": 0.03004,
+      "lr_neg_offsets": 0.03,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.00929,
+      "max_sub_per_pos": 3,
+      "init_beta": 2.0,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1326
+    }
+  },
+  {
+    "fitness": 7.269812595844257,
+    "avg_ssim_sub": 0.971584814786911,
+    "avg_prims_sub": 66.2,
+    "avg_iter200_ssim": 0.9411331117153168,
+    "config": {
+      "lr_pos_means": 0.015,
+      "lr_pos_scales": 0.03004,
+      "lr_neg_offsets": 0.03,
+      "lr_neg_opacities": 0.04,
+      "lr_beta": 0.01,
+      "max_sub_per_pos": 4,
+      "init_beta": 2.0,
+      "sparsity_decay": 0.000844,
+      "alpha_loss_weight": 0.1326
+    }
+  }
+]

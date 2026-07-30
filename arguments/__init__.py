@@ -39,9 +39,10 @@ class ParamGroup:
 
     def extract(self, args):
         group = GroupParams()
-        for arg in vars(args).items():
-            if arg[0] in vars(self) or ("_" + arg[0]) in vars(self):
-                setattr(group, arg[0], arg[1])
+        for key, val in vars(self).items():
+            clean_key = key[1:] if key.startswith("_") else key
+            arg_val = getattr(args, clean_key, val)
+            setattr(group, clean_key, arg_val)
         return group
 
 class ModelParams(ParamGroup): 
@@ -55,7 +56,9 @@ class ModelParams(ParamGroup):
         self.data_device = "cuda"
         self.eval = False
         self.render_items = ['RGB', 'Alpha', 'Normal', 'Depth', 'Edge', 'Curvature']
+        self.sharpen_factor = 0.0
         super().__init__(parser, "Loading Parameters", sentinel)
+
 
     def extract(self, args):
         g = super().extract(args)
@@ -81,10 +84,12 @@ class OptimizationParams(ParamGroup):
         self.opacity_lr = 0.05
         self.scaling_lr = 0.005
         self.rotation_lr = 0.001
+        self.beta_lr = 0.01 # 0.001
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
         self.lambda_dist = 0.0
         self.lambda_normal = 0.05
+        self.lambda_contrast_edge = 0.0
         self.opacity_cull = 0.05
 
         self.densification_interval = 100
@@ -105,8 +110,8 @@ def get_combined_args(parser : ArgumentParser):
         with open(cfgfilepath) as cfg_file:
             print("Config file found: {}".format(cfgfilepath))
             cfgfile_string = cfg_file.read()
-    except TypeError:
-        print("Config file not found at")
+    except (TypeError, FileNotFoundError):
+        print("Config file not found, using command line arguments.")
         pass
     args_cfgfile = eval(cfgfile_string)
 

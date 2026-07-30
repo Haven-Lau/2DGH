@@ -1,0 +1,11 @@
+{
+  "lr_pos_means": 0.0195,
+  "lr_pos_scales": 0.02698,
+  "lr_neg_offsets": 0.03676,
+  "lr_neg_opacities": 0.04,
+  "lr_beta": 0.00929,
+  "max_sub_per_pos": 3,
+  "init_beta": 2.02,
+  "sparsity_decay": 0.000844,
+  "alpha_loss_weight": 0.1699
+}

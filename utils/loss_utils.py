@@ -72,3 +72,39 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
     else:
         return ssim_map.mean(1).mean(1).mean(1)
 
+def contrast_edge_loss(network_output, gt, eps=1e-6):
+    """
+    Computes contrast-weighted edge loss between rendered image and ground truth.
+    Supports [C, H, W] or [B, C, H, W] tensors.
+    """
+    if network_output.dim() == 3:
+        img1 = network_output.unsqueeze(0)
+        img2 = gt.unsqueeze(0)
+    else:
+        img1 = network_output
+        img2 = gt
+
+    channel = img1.size(1)
+    
+    sobel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32, device=img1.device).view(1, 1, 3, 3) / 4.0
+    sobel_y = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], dtype=torch.float32, device=img1.device).view(1, 1, 3, 3) / 4.0
+
+    sobel_x = sobel_x.repeat(channel, 1, 1, 1)
+    sobel_y = sobel_y.repeat(channel, 1, 1, 1)
+
+    grad1_x = F.conv2d(img1, sobel_x, padding=1, groups=channel)
+    grad1_y = F.conv2d(img1, sobel_y, padding=1, groups=channel)
+    grad2_x = F.conv2d(img2, sobel_x, padding=1, groups=channel)
+    grad2_y = F.conv2d(img2, sobel_y, padding=1, groups=channel)
+
+    mag1 = torch.sqrt(grad1_x ** 2 + grad1_y ** 2 + eps)
+    mag2 = torch.sqrt(grad2_x ** 2 + grad2_y ** 2 + eps)
+
+    # Weight edge magnitude loss by target contrast (local gradient strength relative to mean)
+    contrast_weight = mag2 / (mag2.mean() + eps)
+    loss_mag = (torch.abs(mag1 - mag2) * contrast_weight).mean()
+    loss_grad = (torch.abs(grad1_x - grad2_x) + torch.abs(grad1_y - grad2_y)).mean()
+
+    return loss_mag + loss_grad
+
+

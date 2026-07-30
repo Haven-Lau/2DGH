@@ -6,6 +6,8 @@ import io
 import queue
 import threading
 import argparse
+import copy
+import json
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import torch
@@ -44,11 +46,16 @@ def vis_worker_func():
             data = VIS_QUEUE.get(timeout=1.0)
             if data is None:
                 break
-            (target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas, iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active) = data
+            evo_info = None
+            if len(data) == 17:
+                (target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas, iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active, evo_info) = data
+            else:
+                (target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas, iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active) = data
             
             jpeg_bytes = generate_vis_frame_internal(
                 target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas,
-                iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active
+                iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active,
+                evo_info=evo_info
             )
             with VIS_LOCK:
                 LATEST_VIS_IMAGE_JPEG = jpeg_bytes
@@ -177,6 +184,42 @@ def fast_inv_cov_2x2(Cov):
 # Scenic Target Generator (Mountain Silhouette, Sunset Sun, Sky & Clouds)
 # ==============================================================================
 def create_synthetic_target(shape_type='scenic', size=256, device='cuda'):
+    if shape_type.startswith('real_'):
+        import skimage.data as sd
+        real_name = shape_type.replace('real_', '')
+        if real_name == 'astronaut':
+            raw_img = sd.astronaut()
+        elif real_name == 'coffee':
+            raw_img = sd.coffee()
+        elif real_name in ['cat', 'chelsea']:
+            raw_img = sd.chelsea()
+        elif real_name == 'rocket':
+            raw_img = sd.rocket()
+        elif real_name == 'camera':
+            raw_img = sd.camera()
+            if raw_img.ndim == 2:
+                raw_img = cv2.cvtColor(raw_img, cv2.COLOR_GRAY2RGB)
+        elif real_name == 'coins':
+            raw_img = sd.coins()
+            if raw_img.ndim == 2:
+                raw_img = cv2.cvtColor(raw_img, cv2.COLOR_GRAY2RGB)
+        elif real_name in ['random', 'images']:
+            choice_fn = np.random.choice([sd.astronaut, sd.coffee, sd.chelsea, sd.rocket, sd.camera, sd.coins])
+            raw_img = choice_fn()
+            if raw_img.ndim == 2:
+                raw_img = cv2.cvtColor(raw_img, cv2.COLOR_GRAY2RGB)
+        else:
+            raw_img = sd.astronaut()
+
+        raw_resized = cv2.resize(raw_img, (size, size), interpolation=cv2.INTER_AREA)
+        img_np = raw_resized.astype(np.float32) / 255.0  # [H, W, 3] in [0, 1]
+        
+        img_rgb_t = torch.from_numpy(img_np).to(device)    # [H, W, 3]
+        alpha_t = torch.ones(size, size, 1, device=device)  # Opaque foreground alpha
+        
+        target_4ch = torch.cat([img_rgb_t, alpha_t], dim=-1).permute(2, 0, 1).clamp(0.0, 1.0)
+        return target_4ch
+
     y, x = torch.meshgrid(
         torch.linspace(-1, 1, size, device=device),
         torch.linspace(-1, 1, size, device=device),
@@ -641,10 +684,14 @@ class SubtractiveGeneralizedExponential2D(nn.Module):
         # Slot 2: Left end-cap (-0.85, 0), Slot 3: Right end-cap (+0.85, 0)
         init_off_x = torch.zeros(max_pos_primitives, max_sub_per_pos, device=device)
         init_off_y = torch.zeros(max_pos_primitives, max_sub_per_pos, device=device)
-        init_off_y[:, 0] = 0.85   # Top Long Edge
-        init_off_y[:, 1] = -0.85  # Bottom Long Edge
-        init_off_x[:, 2] = -0.85  # Left End-Cap
-        init_off_x[:, 3] = 0.85   # Right End-Cap
+        if max_sub_per_pos >= 1:
+            init_off_y[:, 0] = 0.85   # Top Long Edge
+        if max_sub_per_pos >= 2:
+            init_off_y[:, 1] = -0.85  # Bottom Long Edge
+        if max_sub_per_pos >= 3:
+            init_off_x[:, 2] = -0.85  # Left End-Cap
+        if max_sub_per_pos >= 4:
+            init_off_x[:, 3] = 0.85   # Right End-Cap
 
         self.offset_local_x = nn.Parameter(init_off_x)
         self.offset_local_y = nn.Parameter(init_off_y)
@@ -758,7 +805,7 @@ class SubtractiveGeneralizedExponential2D(nn.Module):
         aspect_ratio = torch.maximum(sx, sy) / (torch.minimum(sx, sy) + 1e-5)
         elongated_mask = (aspect_ratio > 1.8) & self.pos_active
 
-        if elongated_mask.any():
+        if elongated_mask.any() and self.max_sub >= 2:
             is_major_x = (sx > sy)
             drift_slot0 = torch.where(is_major_x, torch.abs(self.offset_local_x[:, 0]), torch.abs(self.offset_local_y[:, 0]))
             drift_slot1 = torch.where(is_major_x, torch.abs(self.offset_local_x[:, 1]), torch.abs(self.offset_local_y[:, 1]))
@@ -816,83 +863,71 @@ class SubtractiveGeneralizedExponential2D(nn.Module):
             target_rgb = target_img[:3]
             target_alpha = target_img[3:4]
 
-            under_accum_error = F.relu(render_rgb - target_rgb).mean(dim=0)
-            over_accum_error = F.relu(target_rgb - render_rgb).mean(dim=0)
-
-            # Zero out under-accumulation error in background pixels (NEVER spawn positive primitives in background!)
-            under_accum_error = torch.where(target_alpha.squeeze(0) > 0.5, under_accum_error, torch.zeros_like(under_accum_error))
-            total_error = under_accum_error + over_accum_error
+            # 1. Total absolute L1 reconstruction error (works for dark blue, black, and light regions!)
+            l1_error_map = torch.abs(render_rgb - target_rgb).mean(dim=0)
+            
+            # Zero out error in empty background pixels
+            l1_error_map = torch.where(target_alpha.squeeze(0) > 0.5, l1_error_map, torch.zeros_like(l1_error_map))
 
             scales_max = torch.exp(self.log_scales_pos).max(dim=-1)[0]
+            avg_err_global = l1_error_map.mean().item()
+            split_thresh = min(0.035, max(0.015, 0.6 * avg_err_global))
 
             active_indices = torch.where(self.pos_active)[0]
             for p_idx in active_indices:
-                if scales_max[p_idx] > 0.08:
+                if scales_max[p_idx] > 0.035:
                     support_mask = (m_pos[:, :, p_idx] <= 2.0)
                     if support_mask.any():
-                        mean_interior_err = total_error[support_mask].mean().item()
+                        mean_interior_err = l1_error_map[support_mask].mean().item()
                         ops_sub = torch.sigmoid(self.raw_opacities_neg[p_idx])
                         half_opacity_stuck = ((ops_sub > 0.3) & (ops_sub < 0.7) & self.neg_active[p_idx]).any().item()
 
-                        if mean_interior_err > 0.06 or half_opacity_stuck:
+                        if mean_interior_err > split_thresh or half_opacity_stuck:
                             self.split_large_primitive(p_idx, reset_subs=True)
 
-            # 1. OVER-ACCUMULATION ERROR: Over-accumulated dark pixels (floater or hole cutout)
-            # Activate subtractor slots on parent primitives covering over-accumulation error!
-            max_over_err, max_over_idx = torch.max(over_accum_error.view(-1), dim=0)
-            if max_over_err > 0.06:
-                H, W = self.img_size, self.img_size
-                py_over = max_over_idx // W
-                px_over = max_over_idx % W
-                err_pos_over = torch.tensor([(px_over.float() / (W - 1)) * 2.0 - 1.0, (py_over.float() / (H - 1)) * 2.0 - 1.0], device=self.device)
+            # 2. Border Margin Guard: Suppress outer 6-pixel picture frame border to prevent edge clumping!
+            guarded_error_map = l1_error_map.clone()
+            guarded_error_map[:6, :] = 0.0
+            guarded_error_map[-6:, :] = 0.0
+            guarded_error_map[:, :6] = 0.0
+            guarded_error_map[:, -6:] = 0.0
 
-                # Find active positive primitive closest to this over-accumulation point
-                dists = torch.norm(self.means_pos - err_pos_over.unsqueeze(0), dim=-1)
-                dists = torch.where(self.pos_active, dists, torch.full_like(dists, 1e5))
-                closest_p_idx = torch.argmin(dists)
-
-                if dists[closest_p_idx] < 0.5:
-                    inactive_slots = torch.where(~self.neg_active[closest_p_idx])[0]
-                    if len(inactive_slots) > 0:
-                        slot_k = inactive_slots[0]
-                        rel_world = err_pos_over - self.means_pos[closest_p_idx]
-                        cos_r = math.cos(self.rotations[closest_p_idx].item())
-                        sin_r = math.sin(self.rotations[closest_p_idx].item())
-                        R_inv = torch.tensor([[cos_r, sin_r], [-sin_r, cos_r]], device=self.device)
-                        rel_local = torch.matmul(R_inv, rel_world.unsqueeze(-1)).squeeze(-1)
-                        scales_p = torch.exp(self.log_scales_pos[closest_p_idx])
-                        off_loc = rel_local / (scales_p + 1e-5)
-
-                        self.offset_local_x[closest_p_idx, slot_k] = off_loc[0].clamp(-1.5, 1.5)
-                        self.offset_local_y[closest_p_idx, slot_k] = off_loc[1].clamp(-1.5, 1.5)
-                        self.raw_opacities_neg[closest_p_idx, slot_k] = 2.0
-                        self.neg_active[closest_p_idx, slot_k] = True
-                        print(f"[Subtractive Spawner] Activated Subtractor Slot #{slot_k.item()} on Primitive #{closest_p_idx.item()} to carve over-accumulation at ({px_over.item()}, {py_over.item()})")
-
-            # 2. UNDER-ACCUMULATION ERROR: Spawn new POSITIVE primitive ONLY at missing-color pixels!
-            max_under_err, max_under_idx = torch.max(under_accum_error.view(-1), dim=0)
-            if max_under_err < 0.07:
+            # 3. SPAWNER: Spawn new POSITIVE primitive at highest error region (dark blue, black, or light!)
+            max_err, max_idx = torch.max(guarded_error_map.view(-1), dim=0)
+            if max_err < 0.020:
                 return
 
             H, W = self.img_size, self.img_size
-            py = max_under_idx // W
-            px = max_under_idx % W
+            py = max_idx // W
+            px = max_idx % W
 
             err_x = (px.float() / (W - 1)) * 2.0 - 1.0
             err_y = (py.float() / (H - 1)) * 2.0 - 1.0
             err_pos = torch.tensor([err_x, err_y], device=self.device)
 
+            # Compute local spatial gradient of error to align primitive parallel to edge contour
+            py_min = max(0, py.item() - 2)
+            py_max = min(H - 1, py.item() + 2)
+            px_min = max(0, px.item() - 2)
+            px_max = min(W - 1, px.item() + 2)
+            patch = l1_error_map[py_min:py_max+1, px_min:px_max+1]
+
+            grad_y = (patch[-1, :].mean() - patch[0, :].mean()).item()
+            grad_x = (patch[:, -1].mean() - patch[:, 0].mean()).item()
+            theta_edge = math.atan2(grad_y, grad_x) + math.pi / 2.0  # Orthogonal to gradient = parallel to edge
+
             inactive_pos = torch.where(~self.pos_active)[0]
             if len(inactive_pos) > 0:
                 idx = inactive_pos[0]
                 self.means_pos[idx] = err_pos
-                target_rgb = target_img[:3, py, px].clamp(1e-4, 1.0 - 1e-4)
-                self.raw_colors[idx] = torch.logit(target_rgb)
+                target_rgb_pixel = target_img[:3, py, px].clamp(1e-4, 1.0 - 1e-4)
+                self.raw_colors[idx] = torch.logit(target_rgb_pixel)
+                self.rotations[idx] = theta_edge
                 self.log_scales_pos[idx] = torch.tensor([-1.2, -2.5], device=self.device)
                 self.raw_opacities_pos[idx] = 2.5
                 self.pos_active[idx] = True
                 self.neg_active[idx, 0] = True
-                print(f"[Positive Spawner] Spawned Primitive #{idx.item()} at missing-color pixel ({px.item()}, {py.item()})")
+                print(f"[Positive Spawner] Spawned Primitive #{idx.item()} at ({px.item()}, {py.item()}) [Color RGB: {target_rgb_pixel.cpu().numpy().round(2)}] aligned {math.degrees(theta_edge):.1f}°")
 
     def prune_useless_primitives(self, target_img=None, opacity_threshold=0.03):
         with torch.no_grad():
@@ -943,9 +978,8 @@ SUB_SLOT_COLORS_BGR = [
     (0, 140, 255),  # Slot 3 = Orange
 ]
 
-def generate_vis_frame_internal(target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas, iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active):
+def generate_vis_frame_internal(target_img, std_render, sub_render, means_pos, means_neg_all, neg_active, pos_active, betas, iteration, loss_std, loss_sub, psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, n_std_active, evo_info=None):
     target_np = (target_img.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
-    std_np = (std_render.permute(1, 2, 0).detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
     sub_np = (sub_render.permute(1, 2, 0).detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
 
     diff = np.abs(sub_np.astype(float) - target_np.astype(float)).mean(axis=2).astype(np.uint8)
@@ -968,8 +1002,6 @@ def generate_vis_frame_internal(target_img, std_render, sub_render, means_pos, m
                     cv2.circle(vector_map, (nx, ny), 3, slot_color, -1)
                     cv2.line(vector_map, (px, py), (nx, ny), slot_color, 1, cv2.LINE_AA)
 
-    active_betas = betas[pos_active]
-    mean_b = active_betas.mean().item() if len(active_betas) > 0 else 2.0
     active_pos_count = pos_active.sum().item()
     total_active_subs = (neg_active & pos_active.unsqueeze(-1)).sum().item()
     total_sub_prims = active_pos_count + total_active_subs
@@ -979,36 +1011,101 @@ def generate_vis_frame_internal(target_img, std_render, sub_render, means_pos, m
         ax.set_facecolor('#0f172a')
         ax.axis('off')
 
-    axes[0, 0].imshow(cv2.cvtColor(target_np, cv2.COLOR_BGR2RGB))
-    axes[0, 0].set_title("Ground Truth (Scenic Sunset & Mountain Ridge)", color='#38bdf8', fontsize=12, fontweight='bold')
+    if evo_info is not None:
+        cand_cfg = evo_info.get('cand_config', {})
+        best_cfg = evo_info.get('best_config', {})
+        gen = evo_info.get('gen', 0)
+        pname = evo_info.get('puzzle_name', '')
+        bfit = evo_info.get('best_fitness', 0.0)
 
-    # DYNAMIC UNCONSTRAINED STANDARD 2DGS ACTIVE COUNT DISPLAYED LIVE
-    axes[0, 1].imshow(cv2.cvtColor(std_np, cv2.COLOR_BGR2RGB))
-    axes[0, 1].set_title(f"Standard 2DGS ({n_std_active} Active Splats)\nSSIM: {ssim_std_val:.4f} | PSNR: {psnr_std:.2f} dB", color='#f43f5e', fontsize=12, fontweight='bold')
+        fig.suptitle(f"[EVOLUTION SEARCH GEN {gen}] Target Puzzle: '{pname}' | Best Suite Fitness Score: {bfit:.2f}",
+                     color='#38bdf8', fontsize=13, fontweight='bold', y=0.98)
 
-    # SUBTRACIVE PRIMITIVE COUNT DISPLAYED LIVE
-    axes[0, 2].imshow(cv2.cvtColor(sub_np, cv2.COLOR_BGR2RGB))
-    axes[0, 2].set_title(f"Subtractive Super-Gaussian ({active_pos_count} Pos + {total_active_subs} Sub = {total_sub_prims} Total)\nSSIM: {ssim_sub_val:.4f} | PSNR: {psnr_sub:.2f} dB", color='#10b981', fontsize=12, fontweight='bold')
+        axes[0, 0].imshow(cv2.cvtColor(target_np, cv2.COLOR_BGR2RGB))
+        axes[0, 0].set_title(f"Target Puzzle ({pname})", color='#38bdf8', fontsize=11, fontweight='bold')
 
-    axes[1, 0].imshow(cv2.cvtColor(diff_colored, cv2.COLOR_BGR2RGB))
-    axes[1, 0].set_title("Subtractive Error Heatmap", color='#94a3b8', fontsize=11)
+        axes[0, 1].imshow(cv2.cvtColor(sub_np, cv2.COLOR_BGR2RGB))
+        axes[0, 1].set_title(f"Subtractive Model ({active_pos_count} Pos + {total_active_subs} Sub = {total_sub_prims} Prims)\nSSIM: {ssim_sub_val:.4f} | PSNR: {psnr_sub:.2f} dB", color='#10b981', fontsize=11, fontweight='bold')
 
-    axes[1, 1].imshow(cv2.cvtColor(vector_map, cv2.COLOR_BGR2RGB))
-    axes[1, 1].set_title("Subtractor Slots (Red=0, Purple=1, Pink=2, Orange=3)", color='#eab308', fontsize=11)
+        axes[0, 2].imshow(cv2.cvtColor(diff_colored, cv2.COLOR_BGR2RGB))
+        axes[0, 2].set_title("Residual Error Heatmap", color='#94a3b8', fontsize=11)
 
-    ax_curve = axes[1, 2]
-    ax_curve.axis('on')
-    ax_curve.tick_params(colors='#94a3b8')
-    for spine in ax_curve.spines.values():
-        spine.set_color('#334155')
+        axes[1, 0].imshow(cv2.cvtColor(vector_map, cv2.COLOR_BGR2RGB))
+        axes[1, 0].set_title("Subtractor Slots (Red=0, Purple=1, Pink=2, Orange=3)", color='#eab308', fontsize=11)
 
-    if len(STATS_LOG['iter']) > 0:
-        ax_curve.plot(STATS_LOG['iter'], STATS_LOG['ssim_std'], label=f'Standard 2DGS SSIM ({n_std_active})', color='#f43f5e', linewidth=2)
-        ax_curve.plot(STATS_LOG['iter'], STATS_LOG['ssim_sub'], label=f'Subtractive SSIM ({total_sub_prims})', color='#10b981', linewidth=2)
-        ax_curve.set_xlabel('Iteration', color='#94a3b8')
-        ax_curve.set_ylabel('SSIM Score', color='#94a3b8')
-        ax_curve.set_title(f"SSIM Structural Convergence (Iter {iteration})", color='#38bdf8', fontsize=11)
-        ax_curve.legend(facecolor='#1e293b', edgecolor='#334155', labelcolor='#f8fafc', loc='lower right')
+        ax_curve = axes[1, 1]
+        ax_curve.axis('on')
+        ax_curve.tick_params(colors='#94a3b8')
+        for spine in ax_curve.spines.values():
+            spine.set_color('#334155')
+
+        if len(STATS_LOG['iter']) > 0:
+            ax_curve.plot(STATS_LOG['iter'], STATS_LOG['ssim_sub'], label=f'Subtractive SSIM ({total_sub_prims} prims)', color='#10b981', linewidth=2.5)
+            ax_curve.set_xlabel('Iteration', color='#94a3b8')
+            ax_curve.set_ylabel('SSIM Score', color='#94a3b8')
+            ax_curve.set_title(f"SSIM Convergence (Iter {iteration})", color='#38bdf8', fontsize=11)
+            ax_curve.legend(facecolor='#1e293b', edgecolor='#334155', labelcolor='#f8fafc', loc='lower right')
+
+        ax_cfg = axes[1, 2]
+        ax_cfg.axis('off')
+        
+        cfg_text = (
+            f"[CANDIDATE CONFIG (Gen {gen})]\n"
+            f" • lr_pos_means:   {cand_cfg.get('lr_pos_means', 0):.5f}\n"
+            f" • lr_pos_scales:  {cand_cfg.get('lr_pos_scales', 0):.5f}\n"
+            f" • lr_neg_offsets: {cand_cfg.get('lr_neg_offsets', 0):.5f}\n"
+            f" • lr_neg_opacities:{cand_cfg.get('lr_neg_opacities', 0):.5f}\n"
+            f" • lr_beta:        {cand_cfg.get('lr_beta', 0):.5f}\n"
+            f" • max_sub_slots:  {cand_cfg.get('max_sub_per_pos', 0)}\n"
+            f" • init_beta:       {cand_cfg.get('init_beta', 0):.3f}\n"
+            f" • sparsity_decay: {cand_cfg.get('sparsity_decay', 0):.6f}\n"
+            f" • alpha_loss_w:   {cand_cfg.get('alpha_loss_weight', 0):.4f}\n\n"
+            f"[BEST EVOLVED CONFIG]\n"
+            f" • lr_pos_means:   {best_cfg.get('lr_pos_means', 0):.5f}\n"
+            f" • lr_pos_scales:  {best_cfg.get('lr_pos_scales', 0):.5f}\n"
+            f" • lr_neg_offsets: {best_cfg.get('lr_neg_offsets', 0):.5f}\n"
+            f" • lr_neg_opacities:{best_cfg.get('lr_neg_opacities', 0):.5f}\n"
+            f" • lr_beta:        {best_cfg.get('lr_beta', 0):.5f}\n"
+            f" • max_sub_slots:  {best_cfg.get('max_sub_per_pos', 0)}\n"
+            f" • init_beta:       {best_cfg.get('init_beta', 0):.3f}\n"
+            f" • sparsity_decay: {best_cfg.get('sparsity_decay', 0):.6f}\n"
+            f" • alpha_loss_w:   {best_cfg.get('alpha_loss_weight', 0):.4f}"
+        )
+        ax_cfg.text(0.05, 0.95, cfg_text, transform=ax_cfg.transAxes, color='#f8fafc',
+                    fontsize=8.5, family='monospace', verticalalignment='top',
+                    bbox=dict(boxstyle='round,pad=0.6', facecolor='#1e293b', edgecolor='#38bdf8', alpha=0.95))
+
+    else:
+        std_np = (std_render.permute(1, 2, 0).detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+
+        axes[0, 0].imshow(cv2.cvtColor(target_np, cv2.COLOR_BGR2RGB))
+        axes[0, 0].set_title("Ground Truth", color='#38bdf8', fontsize=12, fontweight='bold')
+
+        axes[0, 1].imshow(cv2.cvtColor(std_np, cv2.COLOR_BGR2RGB))
+        axes[0, 1].set_title(f"Standard 2DGS ({n_std_active} Active Splats)\nSSIM: {ssim_std_val:.4f} | PSNR: {psnr_std:.2f} dB", color='#f43f5e', fontsize=12, fontweight='bold')
+
+        axes[0, 2].imshow(cv2.cvtColor(sub_np, cv2.COLOR_BGR2RGB))
+        axes[0, 2].set_title(f"Subtractive Super-Gaussian ({active_pos_count} Pos + {total_active_subs} Sub = {total_sub_prims} Total)\nSSIM: {ssim_sub_val:.4f} | PSNR: {psnr_sub:.2f} dB", color='#10b981', fontsize=12, fontweight='bold')
+
+        axes[1, 0].imshow(cv2.cvtColor(diff_colored, cv2.COLOR_BGR2RGB))
+        axes[1, 0].set_title("Subtractive Error Heatmap", color='#94a3b8', fontsize=11)
+
+        axes[1, 1].imshow(cv2.cvtColor(vector_map, cv2.COLOR_BGR2RGB))
+        axes[1, 1].set_title("Subtractor Slots (Red=0, Purple=1, Pink=2, Orange=3)", color='#eab308', fontsize=11)
+
+        ax_curve = axes[1, 2]
+        ax_curve.axis('on')
+        ax_curve.tick_params(colors='#94a3b8')
+        for spine in ax_curve.spines.values():
+            spine.set_color('#334155')
+
+        if len(STATS_LOG['iter']) > 0:
+            ax_curve.plot(STATS_LOG['iter'], STATS_LOG['ssim_std'], label=f'Standard 2DGS SSIM ({n_std_active})', color='#f43f5e', linewidth=2)
+            ax_curve.plot(STATS_LOG['iter'], STATS_LOG['ssim_sub'], label=f'Subtractive SSIM ({total_sub_prims})', color='#10b981', linewidth=2)
+            ax_curve.set_xlabel('Iteration', color='#94a3b8')
+            ax_curve.set_ylabel('SSIM Score', color='#94a3b8')
+            ax_curve.set_title(f"SSIM Convergence (Iter {iteration})", color='#38bdf8', fontsize=11)
+            ax_curve.legend(facecolor='#1e293b', edgecolor='#334155', labelcolor='#f8fafc', loc='lower right')
 
     plt.tight_layout()
 
@@ -1019,15 +1116,282 @@ def generate_vis_frame_internal(target_img, std_render, sub_render, means_pos, m
     return buf.getvalue()
 
 # ==============================================================================
-# Main Optimization & Benchmark Routine
+# Automated Evolutionary Hyperparameter Optimization Engine (--evo)
 # ==============================================================================
+class HyperparameterConfig:
+    def __init__(self, 
+                 lr_pos_means=0.015,
+                 lr_pos_scales=0.035,
+                 lr_neg_offsets=0.03,
+                 lr_neg_opacities=0.04,
+                 lr_beta=0.01,
+                 max_sub_per_pos=4,
+                 init_beta=2.0,
+                 sparsity_decay=0.0005,
+                 alpha_loss_weight=0.20):
+        self.lr_pos_means = float(lr_pos_means)
+        self.lr_pos_scales = float(lr_pos_scales)
+        self.lr_neg_offsets = float(lr_neg_offsets)
+        self.lr_neg_opacities = float(lr_neg_opacities)
+        self.lr_beta = float(lr_beta)
+        self.max_sub_per_pos = int(max_sub_per_pos)
+        self.init_beta = float(init_beta)
+        self.sparsity_decay = float(sparsity_decay)
+        self.alpha_loss_weight = float(alpha_loss_weight)
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(
+            lr_pos_means=d.get('lr_pos_means', 0.015),
+            lr_pos_scales=d.get('lr_pos_scales', 0.035),
+            lr_neg_offsets=d.get('lr_neg_offsets', 0.03),
+            lr_neg_opacities=d.get('lr_neg_opacities', 0.04),
+            lr_beta=d.get('lr_beta', 0.01),
+            max_sub_per_pos=d.get('max_sub_per_pos', 4),
+            init_beta=d.get('init_beta', 2.0),
+            sparsity_decay=d.get('sparsity_decay', 0.0005),
+            alpha_loss_weight=d.get('alpha_loss_weight', 0.20)
+        )
+
+    def mutate(self):
+        mutated = copy.deepcopy(self)
+        genes = [
+            'lr_pos_means', 'lr_pos_scales', 'lr_neg_offsets', 'lr_neg_opacities',
+            'lr_beta', 'max_sub_per_pos', 'init_beta', 'sparsity_decay', 'alpha_loss_weight'
+        ]
+        n_mut = np.random.randint(1, 3)
+        chosen = np.random.choice(genes, size=n_mut, replace=False)
+        for g in chosen:
+            if g == 'max_sub_per_pos':
+                mutated.max_sub_per_pos = int(np.random.choice([2, 3, 4, 5, 6]))
+            elif g == 'init_beta':
+                mutated.init_beta = float(np.clip(mutated.init_beta + np.random.normal(0, 0.4), 1.2, 5.0))
+            elif g == 'sparsity_decay':
+                mutated.sparsity_decay = float(np.clip(mutated.sparsity_decay * np.random.uniform(0.65, 1.45), 0.0001, 0.0030))
+            elif g == 'alpha_loss_weight':
+                mutated.alpha_loss_weight = float(np.clip(mutated.alpha_loss_weight + np.random.normal(0, 0.05), 0.05, 0.50))
+            else:
+                current_val = getattr(mutated, g)
+                new_val = current_val * np.random.uniform(0.70, 1.40)
+                setattr(mutated, g, float(np.clip(new_val, 0.002, 0.10)))
+        return mutated
+
+    def to_dict(self):
+        return {
+            'lr_pos_means': round(self.lr_pos_means, 5),
+            'lr_pos_scales': round(self.lr_pos_scales, 5),
+            'lr_neg_offsets': round(self.lr_neg_offsets, 5),
+            'lr_neg_opacities': round(self.lr_neg_opacities, 5),
+            'lr_beta': round(self.lr_beta, 5),
+            'max_sub_per_pos': self.max_sub_per_pos,
+            'init_beta': round(self.init_beta, 3),
+            'sparsity_decay': round(self.sparsity_decay, 6),
+            'alpha_loss_weight': round(self.alpha_loss_weight, 4)
+        }
+
+def evaluate_config_on_puzzle(config, shape_name, device, iterations=400, resolution=256, max_pos=40, evo_info=None):
+    target = create_synthetic_target(shape_type=shape_name, size=resolution, device=device)
+
+    sub_model = SubtractiveGeneralizedExponential2D(
+        max_pos_primitives=max_pos,
+        max_sub_per_pos=config.max_sub_per_pos,
+        init_pos_primitives=12,
+        target_img=target,
+        img_size=resolution,
+        device=device,
+        learnable_beta=True,
+        initial_beta=config.init_beta
+    )
+
+    param_groups = [
+        {'params': [sub_model.means_pos, sub_model.rotations, sub_model.raw_opacities_pos, sub_model.raw_colors], 'lr': config.lr_pos_means},
+        {'params': [sub_model.log_scales_pos], 'lr': config.lr_pos_scales},
+        {'params': [sub_model.offset_local_x, sub_model.offset_local_y, sub_model.raw_scale_ratio_neg], 'lr': config.lr_neg_offsets},
+        {'params': [sub_model.raw_opacities_neg], 'lr': config.lr_neg_opacities},
+        {'params': [sub_model.raw_betas], 'lr': config.lr_beta}
+    ]
+    opt_sub = torch.optim.Adam(param_groups)
+
+    iter200_ssim_sub = 0.0
+
+    for i in range(1, iterations + 1):
+        opt_sub.zero_grad()
+        sub_render, means_pos, means_neg_all, neg_active, betas, pos_active, m_pos = sub_model.render(return_primitives_info=True)
+        img_loss_sub_rgb = F.mse_loss(sub_render[:3], target[:3])
+        img_loss_sub_alpha = F.l1_loss(sub_render[3:4], target[3:4])
+        img_loss_sub = img_loss_sub_rgb + config.alpha_loss_weight * img_loss_sub_alpha
+        
+        op_neg = torch.sigmoid(sub_model.raw_opacities_neg)
+        bimodal_penalty = torch.mean(op_neg * (1.0 - op_neg))
+        op_pos_mean = torch.sigmoid(sub_model.raw_opacities_pos)[sub_model.pos_active].mean() if sub_model.pos_active.any() else 0.0
+        op_neg_mean = op_neg[sub_model.neg_active & sub_model.pos_active.unsqueeze(-1)].mean() if (sub_model.neg_active & sub_model.pos_active.unsqueeze(-1)).any() else 0.0
+        reg_loss = 0.01 * bimodal_penalty + config.sparsity_decay * op_pos_mean + config.sparsity_decay * op_neg_mean
+
+        total_loss_sub = img_loss_sub + reg_loss
+        total_loss_sub.backward()
+
+        if i >= 80 and i % 100 == 0:
+            sub_model.adaptive_interior_error_split(m_pos, sub_render.detach(), target)
+
+        opt_sub.step()
+
+        if i % 150 == 0:
+            sub_model.prune_useless_primitives(target_img=target, opacity_threshold=0.03)
+
+        if i == 200:
+            with torch.no_grad():
+                iter200_ssim_sub = compute_ssim_tensor(sub_render[:3].detach(), target[:3])
+
+        if i % 40 == 0 or i == 1 or i == iterations:
+            with torch.no_grad():
+                psnr_sub = -10.0 * math.log10(img_loss_sub_rgb.item() + 1e-8)
+                ssim_sub_val = compute_ssim_tensor(sub_render[:3].detach(), target[:3])
+
+                STATS_LOG['iter'].append(i)
+                STATS_LOG['ssim_sub'].append(ssim_sub_val)
+                STATS_LOG['loss_sub'].append(img_loss_sub.item())
+                STATS_LOG['psnr_sub'].append(psnr_sub)
+
+                if not VIS_QUEUE.full():
+                    VIS_QUEUE.put_nowait((
+                        target[:3].detach(), sub_render[:3].detach(), sub_render[:3].detach(),
+                        means_pos.detach(), means_neg_all.detach(), neg_active.detach(), pos_active.detach(), betas.detach(),
+                        i, img_loss_sub.item(), img_loss_sub.item(),
+                        psnr_sub, psnr_sub, ssim_sub_val, ssim_sub_val, 0,
+                        evo_info
+                    ))
+
+    with torch.no_grad():
+        final_ssim_sub = compute_ssim_tensor(sub_render[:3].detach(), target[:3])
+        active_pos_count = pos_active.sum().item()
+        total_subs = (neg_active & pos_active.unsqueeze(-1)).sum().item()
+        total_prims_sub = active_pos_count + total_subs
+
+    return {
+        'ssim_sub': final_ssim_sub,
+        'prims_sub': total_prims_sub,
+        'iter200_ssim': iter200_ssim_sub
+    }
+
+def evaluate_config_on_suite(config, puzzle_suite, device, iterations=400, resolution=256, gen=0, best_config=None, best_fitness=0.0):
+    results = []
+    for shape_name in puzzle_suite:
+        evo_info = {
+            'gen': gen,
+            'puzzle_name': shape_name,
+            'cand_config': config.to_dict(),
+            'best_config': best_config.to_dict() if best_config is not None else config.to_dict(),
+            'best_fitness': best_fitness
+        }
+        res = evaluate_config_on_puzzle(config, shape_name, device, iterations=iterations, resolution=resolution, evo_info=evo_info)
+        results.append(res)
+
+    avg_ssim_sub = float(np.mean([r['ssim_sub'] for r in results]))
+    avg_prims_sub = float(np.mean([r['prims_sub'] for r in results]))
+    avg_iter200_ssim = float(np.mean([r['iter200_ssim'] for r in results]))
+
+    fitness = (100.0 * avg_ssim_sub) - (1.5 * avg_prims_sub) + (10.0 * avg_iter200_ssim)
+
+    return {
+        'fitness': fitness,
+        'avg_ssim_sub': avg_ssim_sub,
+        'avg_prims_sub': avg_prims_sub,
+        'avg_iter200_ssim': avg_iter200_ssim,
+        'config': config.to_dict()
+    }
+
+def run_evolutionary_search(device, args):
+    puzzle_suite = [
+        "circle", "square", "thin_rectangle", "l_shape", "square_hole",
+        "thin_slits", "star", "overlapping_disks", "layered_composition", "stained_glass"
+    ]
+
+    print("\n" + "="*110)
+    print(" 🧬 [EVOLUTIONARY SEARCH MODE ACTIVE] Optimizing Hyperparameters across 10 Fixed Benchmark Puzzles")
+    print(f"    Iterations per Puzzle: {args.iterations} | Target Suite: {len(puzzle_suite)} shapes")
+    print("="*110)
+
+    os.makedirs("output_prototype_2d", exist_ok=True)
+    leaderboard_path = os.path.join("output_prototype_2d", "evolution_leaderboard.json")
+    best_config_path = os.path.join("output_prototype_2d", "best_evolved_config.json")
+
+    best_config = HyperparameterConfig()
+    if os.path.exists(best_config_path):
+        try:
+            with open(best_config_path, "r") as f:
+                saved_dict = json.load(f)
+            best_config = HyperparameterConfig.from_dict(saved_dict)
+            print(f"\n 📂 [RESUMED CHAMPION CONFIG FROM DISK]: {best_config_path}")
+            print(f"    Loaded Parameters: {best_config.to_dict()}")
+        except Exception as e:
+            print(f" [Warning] Could not load persisted config ({e}). Starting from default baseline.")
+
+    print("\n[Gen 0] Evaluating Baseline Hyperparameter Configuration...")
+    best_eval = evaluate_config_on_suite(best_config, puzzle_suite, device, iterations=args.iterations, resolution=args.resolution, gen=0, best_config=best_config, best_fitness=0.0)
+    best_fitness = best_eval['fitness']
+
+    leaderboard = [best_eval]
+    
+    print("\n" + "#"*110)
+    print(f" 🏆 [GEN 0 BASELINE COMPLETE] Fitness: {best_fitness:.2f} | Avg SSIM: {best_eval['avg_ssim_sub']:.4f} | Avg Prims: {best_eval['avg_prims_sub']:.1f} | Speed (Iter 200 SSIM): {best_eval['avg_iter200_ssim']:.4f}")
+    print("#"*110)
+
+    with open(leaderboard_path, "w") as f:
+        json.dump(leaderboard, f, indent=2)
+    with open(best_config_path, "w") as f:
+        json.dump(best_config.to_dict(), f, indent=2)
+
+    gen = 0
+    while True:
+        gen += 1
+        candidate_config = best_config.mutate()
+
+        print("\n" + "-"*110)
+        print(f" 🧬 [GEN {gen}] Testing Mutated Candidate Hyperparameters...")
+        print(f"    Mutated Config: {candidate_config.to_dict()}")
+        print("-" * 110)
+
+        for k in STATS_LOG.keys():
+            STATS_LOG[k].clear()
+
+        cand_eval = evaluate_config_on_suite(candidate_config, puzzle_suite, device, iterations=args.iterations, resolution=args.resolution, gen=gen, best_config=best_config, best_fitness=best_fitness)
+        cand_fitness = cand_eval['fitness']
+
+        print(f" [GEN {gen} EVALUATION RESULT] Candidate Fitness: {cand_fitness:.2f} (Best: {best_fitness:.2f})")
+        print(f"    Candidate Avg SSIM: {cand_eval['avg_ssim_sub']:.4f} | Avg Prims: {cand_eval['avg_prims_sub']:.1f} | Speed: {cand_eval['avg_iter200_ssim']:.4f}")
+
+        if cand_fitness > best_fitness:
+            diff_fit = cand_fitness - best_fitness
+            diff_ssim = cand_eval['avg_ssim_sub'] - best_eval['avg_ssim_sub']
+            diff_prims = cand_eval['avg_prims_sub'] - best_eval['avg_prims_sub']
+
+            best_fitness = cand_fitness
+            best_config = candidate_config
+            best_eval = cand_eval
+
+            leaderboard.insert(0, cand_eval)
+            leaderboard = leaderboard[:10]
+
+            print("\n" + "🎉"*55)
+            print(f" 🏆 [NEW BEST CONFIG EVOLVED AT GEN {gen}!] Fitness Gain: +{diff_fit:.2f} ({best_fitness:.2f})")
+            print(f"    SSIM Gain: {diff_ssim:+.4f} ({best_eval['avg_ssim_sub']:.4f}) | Splat Reduction: {diff_prims:+.1f} ({best_eval['avg_prims_sub']:.1f})")
+            print(f"    Evolved Parameters: {best_config.to_dict()}")
+            print("🎉"*55 + "\n")
+
+            with open(leaderboard_path, "w") as f:
+                json.dump(leaderboard, f, indent=2)
+            with open(best_config_path, "w") as f:
+                json.dump(best_config.to_dict(), f, indent=2)
+            print(f" [Leaderboard Saved] Best evolved config persisted to: {best_config_path}")
+
 # ==============================================================================
 # Main Optimization & Benchmark Routine
 # ==============================================================================
 def main():
     parser = argparse.ArgumentParser(description="Unconstrained Dynamic Subtractive vs 2DGS Benchmark")
-    parser.add_argument("--shape", type=str, default="scenic", choices=["scenic", "circle", "square", "thin_rectangle", "l_shape", "circle_hole", "square_hole", "thin_slits", "star", "overlapping_disks", "layered_composition", "color_grid", "stained_glass", "super_thin_needles", "needles", "random", "random_procedural"])
+    parser.add_argument("--shape", type=str, default="scenic", choices=["scenic", "circle", "square", "thin_rectangle", "l_shape", "circle_hole", "square_hole", "thin_slits", "star", "overlapping_disks", "layered_composition", "color_grid", "stained_glass", "super_thin_needles", "needles", "random", "random_procedural", "real_astronaut", "real_coffee", "real_cat", "real_rocket", "real_camera", "real_coins", "real_random"])
     parser.add_argument("--continuous", action="store_true", default=False, help="Continuously generate new target shapes and loop indefinitely")
+    parser.add_argument("--evo", action="store_true", default=False, help="Run Evolutionary Hyperparameter Search Mode across 10 benchmark puzzles")
     parser.add_argument("--resolution", type=int, default=256)
     parser.add_argument("--iterations", type=int, default=3000)
     parser.add_argument("--max_pos", type=int, default=40)
@@ -1038,11 +1402,20 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
+    if args.shape.startswith('real_') and args.max_pos == 40:
+        args.max_pos = 120  # Expand max positive primitives for complex real photographic targets
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"[Dynamic Benchmark] Operating on device: {device}")
     print(f"[Dynamic Benchmark] Standard 2DGS and Subtractive models both densify dynamically!")
 
     start_visualization_server(port=args.port)
+
+    if args.evo:
+        if args.iterations == 3000:
+            args.iterations = 400  # Default to 400 iterations for --evo search
+        run_evolutionary_search(device, args)
+        return
 
     available_shapes = ["circle", "square", "thin_rectangle", "l_shape", "circle_hole", "square_hole", "thin_slits", "star", "overlapping_disks", "layered_composition", "color_grid", "stained_glass", "super_thin_needles", "random_procedural"]
 
@@ -1065,9 +1438,13 @@ def main():
 
         target = create_synthetic_target(shape_type=current_shape, size=args.resolution, device=device)
 
-        std_model = Standard2DGaussians(max_primitives=200, init_primitives=20, target_img=target, img_size=args.resolution, device=device)
+        is_real = current_shape.startswith('real_')
+        std_capacity = 300 if is_real else 200
+        sub_capacity = 200 if is_real else args.max_pos
+
+        std_model = Standard2DGaussians(max_primitives=std_capacity, init_primitives=20, target_img=target, img_size=args.resolution, device=device)
         sub_model = SubtractiveGeneralizedExponential2D(
-            max_pos_primitives=args.max_pos,
+            max_pos_primitives=sub_capacity,
             max_sub_per_pos=args.max_sub,
             init_pos_primitives=args.init_pos,
             target_img=target,
@@ -1127,40 +1504,40 @@ def main():
                 std_model.prune_useless_primitives(target_img=target, opacity_threshold=0.03)
                 sub_model.prune_useless_primitives(target_img=target, opacity_threshold=0.03)
 
-            with torch.no_grad():
-                psnr_std = -10.0 * math.log10(loss_std_rgb.item() + 1e-8)
-                psnr_sub = -10.0 * math.log10(img_loss_sub_rgb.item() + 1e-8)
-                
-                ssim_std_val = compute_ssim_tensor(std_render[:3].detach(), target[:3])
-                ssim_sub_val = compute_ssim_tensor(sub_render[:3].detach(), target[:3])
-
-                active_betas = betas[pos_active]
-                mean_b = active_betas.mean().item() if len(active_betas) > 0 else 2.0
-                total_subs = (neg_active & pos_active.unsqueeze(-1)).sum().item()
-                total_sub_prims = pos_active.sum().item() + total_subs
-                std_active_count = std_model.active.sum().item()
-
             if i % 50 == 0 or i == 1 or i == args.iterations:
-                active_pos_count = pos_active.sum().item()
-                print(f"{i:<6} | {ssim_std_val:<10.4f} | {ssim_sub_val:<10.4f} | {psnr_std:<10.2f} | {psnr_sub:<10.2f} | {std_active_count:<10} | {active_pos_count:<14} | {total_subs:<15}")
+                with torch.no_grad():
+                    psnr_std = -10.0 * math.log10(loss_std_rgb.item() + 1e-8)
+                    psnr_sub = -10.0 * math.log10(img_loss_sub_rgb.item() + 1e-8)
+                    
+                    ssim_std_val = compute_ssim_tensor(std_render[:3].detach(), target[:3])
+                    ssim_sub_val = compute_ssim_tensor(sub_render[:3].detach(), target[:3])
 
-                STATS_LOG['iter'].append(i)
-                STATS_LOG['loss_std'].append(loss_std.item())
-                STATS_LOG['loss_sub'].append(img_loss_sub.item())
-                STATS_LOG['psnr_std'].append(psnr_std)
-                STATS_LOG['psnr_sub'].append(psnr_sub)
-                STATS_LOG['ssim_std'].append(ssim_std_val)
-                STATS_LOG['ssim_sub'].append(ssim_sub_val)
-                STATS_LOG['active_neg_count'].append(total_subs)
-                STATS_LOG['active_pos_count'].append(active_pos_count)
-                STATS_LOG['mean_beta'].append(mean_b)
+                    active_betas = betas[pos_active]
+                    mean_b = active_betas.mean().item() if len(active_betas) > 0 else 2.0
+                    total_subs = (neg_active & pos_active.unsqueeze(-1)).sum().item()
+                    total_sub_prims = pos_active.sum().item() + total_subs
+                    std_active_count = std_model.active.sum().item()
+                    active_pos_count = pos_active.sum().item()
 
-                if not VIS_QUEUE.full():
-                    VIS_QUEUE.put_nowait((
-                        target[:3].detach(), std_render[:3].detach(), sub_render[:3].detach(),
-                        means_pos.detach(), means_neg_all.detach(), neg_active.detach(), pos_active.detach(), betas.detach(),
-                        i, loss_std.item(), img_loss_sub.item(), psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, std_active_count
-                    ))
+                    print(f"{i:<6} | {ssim_std_val:<10.4f} | {ssim_sub_val:<10.4f} | {psnr_std:<10.2f} | {psnr_sub:<10.2f} | {std_active_count:<10} | {active_pos_count:<14} | {total_subs:<15}")
+
+                    STATS_LOG['iter'].append(i)
+                    STATS_LOG['loss_std'].append(loss_std.item())
+                    STATS_LOG['loss_sub'].append(img_loss_sub.item())
+                    STATS_LOG['psnr_std'].append(psnr_std)
+                    STATS_LOG['psnr_sub'].append(psnr_sub)
+                    STATS_LOG['ssim_std'].append(ssim_std_val)
+                    STATS_LOG['ssim_sub'].append(ssim_sub_val)
+                    STATS_LOG['active_neg_count'].append(total_subs)
+                    STATS_LOG['active_pos_count'].append(active_pos_count)
+                    STATS_LOG['mean_beta'].append(mean_b)
+
+                    if not VIS_QUEUE.full():
+                        VIS_QUEUE.put_nowait((
+                            target[:3].detach(), std_render[:3].detach(), sub_render[:3].detach(),
+                            means_pos.detach(), means_neg_all.detach(), neg_active.detach(), pos_active.detach(), betas.detach(),
+                            i, loss_std.item(), img_loss_sub.item(), psnr_std, psnr_sub, ssim_std_val, ssim_sub_val, std_active_count
+                        ))
 
         total_time = time.time() - start_time
         print("-" * 110)

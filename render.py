@@ -21,8 +21,10 @@ from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel
 from utils.mesh_utils import GaussianExtractor, to_cam_open3d, post_process_mesh
-from utils.render_utils import generate_path, create_videos
-
+import numpy as np
+from PIL import Image
+from utils.graphics_utils import getProjectionMatrix
+from utils.render_utils import transform_poses_pca, generate_ellipse_path_2loops, pad_poses, save_img_f32, create_videos
 import open3d as o3d
 
 if __name__ == "__main__":
@@ -71,17 +73,50 @@ if __name__ == "__main__":
     
     
     if args.render_path:
-        print("render videos ...")
+        print("Rendering 2K video frames directly to disk...")
         traj_dir = os.path.join(args.model_path, 'traj', "ours_{}".format(scene.loaded_iter))
-        os.makedirs(traj_dir, exist_ok=True)
-        n_fames = 240
-        cam_traj = generate_path(scene.getTrainCameras(), n_frames=n_fames)
-        gaussExtractor.reconstruction(cam_traj)
-        gaussExtractor.export_image(traj_dir)
-        create_videos(base_dir=traj_dir,
-                    input_dir=traj_dir, 
-                    out_name='render_traj', 
-                    num_frames=n_fames)
+        renders_dir = os.path.join(traj_dir, "renders")
+        vis_dir = os.path.join(traj_dir, "vis")
+        os.makedirs(renders_dir, exist_ok=True)
+        os.makedirs(vis_dir, exist_ok=True)
+
+        n_frames = 720
+        target_res = 2000
+
+        base_cam = scene.getTrainCameras()[0]
+        fovx = base_cam.FoVx
+        fovy = base_cam.FoVy
+        proj_matrix = getProjectionMatrix(znear=0.01, zfar=100.0, fovX=fovx, fovY=fovy).transpose(0, 1).cuda()
+
+        c2ws = np.array([np.linalg.inv(np.asarray((cam.world_view_transform.T).cpu().numpy())) for cam in scene.getTrainCameras()])
+        pose = c2ws[:, :3, :] @ np.diag([1, -1, -1, 1])
+        pose_recenter, colmap_to_world_transform = transform_poses_pca(pose)
+
+        new_poses = generate_ellipse_path_2loops(poses=pose_recenter, n_frames=n_frames)
+        new_poses = np.linalg.inv(colmap_to_world_transform) @ pad_poses(new_poses)
+
+        with torch.no_grad():
+            for i, c2w in tqdm(enumerate(new_poses), total=n_frames, desc="Rendering 2K frames"):
+                c2w_mat = c2w @ np.diag([1, -1, -1, 1])
+                
+                base_cam.image_height = target_res
+                base_cam.image_width = target_res
+                base_cam.world_view_transform = torch.from_numpy(np.linalg.inv(c2w_mat).T).float().cuda()
+                base_cam.projection_matrix = proj_matrix
+                base_cam.full_proj_transform = (base_cam.world_view_transform.unsqueeze(0).bmm(proj_matrix.unsqueeze(0))).squeeze(0)
+                base_cam.camera_center = base_cam.world_view_transform.inverse()[3, :3]
+
+                render_pkg = render(base_cam, gaussians, pipe, background)
+                rgb = render_pkg['render']
+
+                rgb_np = (torch.clamp(rgb, 0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy() * 255.0).astype(np.uint8)
+                Image.fromarray(rgb_np).save(os.path.join(renders_dir, f"{i:05d}.jpg"), "JPEG", quality=95)
+
+                del render_pkg, rgb, rgb_np
+                torch.cuda.empty_cache()
+
+        print("Combining frames into video...")
+        create_videos(base_dir=traj_dir, input_dir=traj_dir, out_name='render_traj_2k_2loops', num_frames=n_frames, tags=['color'])
 
     if not args.skip_mesh:
         print("export mesh ...")

@@ -102,7 +102,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         opacities = opacity,
         scales = scales,
         rotations = rotations,
-        cov3D_precomp = cov3D_precomp
+        cov3D_precomp = cov3D_precomp,
+        betas = pc.get_beta,
     )
     
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
