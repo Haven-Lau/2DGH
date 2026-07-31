@@ -39,10 +39,9 @@ class ParamGroup:
 
     def extract(self, args):
         group = GroupParams()
-        for key, val in vars(self).items():
-            clean_key = key[1:] if key.startswith("_") else key
-            arg_val = getattr(args, clean_key, val)
-            setattr(group, clean_key, arg_val)
+        for arg in vars(args).items():
+            if arg[0] in vars(self) or ("_" + arg[0]) in vars(self):
+                setattr(group, arg[0], arg[1])
         return group
 
 class ModelParams(ParamGroup): 
@@ -110,8 +109,8 @@ def get_combined_args(parser : ArgumentParser):
         with open(cfgfilepath) as cfg_file:
             print("Config file found: {}".format(cfgfilepath))
             cfgfile_string = cfg_file.read()
-    except (TypeError, FileNotFoundError):
-        print("Config file not found, using command line arguments.")
+    except TypeError:
+        print("Config file not found at")
         pass
     args_cfgfile = eval(cfgfile_string)
 
