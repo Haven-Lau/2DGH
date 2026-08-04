@@ -72,7 +72,7 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
     else:
         return ssim_map.mean(1).mean(1).mean(1)
 
-def contrast_edge_loss(network_output, gt, eps=1e-6):
+def contrast_edge_loss(network_output, gt, eps=1e-6, pad_mode='zero'):
     """
     Computes contrast-weighted edge loss between rendered image and ground truth.
     Supports [C, H, W] or [B, C, H, W] tensors.
@@ -92,10 +92,21 @@ def contrast_edge_loss(network_output, gt, eps=1e-6):
     sobel_x = sobel_x.repeat(channel, 1, 1, 1)
     sobel_y = sobel_y.repeat(channel, 1, 1, 1)
 
-    grad1_x = F.conv2d(img1, sobel_x, padding=1, groups=channel)
-    grad1_y = F.conv2d(img1, sobel_y, padding=1, groups=channel)
-    grad2_x = F.conv2d(img2, sobel_x, padding=1, groups=channel)
-    grad2_y = F.conv2d(img2, sobel_y, padding=1, groups=channel)
+    if pad_mode == 'zero':
+        # Original behaviour. Note this invents an edge all the way around the frame
+        # wherever the image is non-zero at the border - measured at 37-50x the interior
+        # edge magnitude on a white background, and contrast_weight then up-weights it.
+        grad1_x = F.conv2d(img1, sobel_x, padding=1, groups=channel)
+        grad1_y = F.conv2d(img1, sobel_y, padding=1, groups=channel)
+        grad2_x = F.conv2d(img2, sobel_x, padding=1, groups=channel)
+        grad2_y = F.conv2d(img2, sobel_y, padding=1, groups=channel)
+    else:
+        p1 = F.pad(img1, (1, 1, 1, 1), mode=pad_mode)
+        p2 = F.pad(img2, (1, 1, 1, 1), mode=pad_mode)
+        grad1_x = F.conv2d(p1, sobel_x, groups=channel)
+        grad1_y = F.conv2d(p1, sobel_y, groups=channel)
+        grad2_x = F.conv2d(p2, sobel_x, groups=channel)
+        grad2_y = F.conv2d(p2, sobel_y, groups=channel)
 
     mag1 = torch.sqrt(grad1_x ** 2 + grad1_y ** 2 + eps)
     mag2 = torch.sqrt(grad2_x ** 2 + grad2_y ** 2 + eps)

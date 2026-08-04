@@ -31,12 +31,11 @@ except ImportError:
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
-    gaussians = GaussianModel(dataset.sh_degree)
+    gaussians = GaussianModel(dataset.sh_degree, beta_param=getattr(opt, "beta_param", "direct"))
     if hasattr(opt, 'sharpen_factor'):
         dataset.sharpen_factor = opt.sharpen_factor
     scene = Scene(dataset, gaussians)
 
-    gaussians.training_setup(opt)
     if checkpoint:
         if checkpoint.endswith(".ply"):
             print(f"Loading point cloud checkpoint from {checkpoint}")
@@ -46,9 +45,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if match:
                 first_iter = int(match.group(1))
                 print(f"Resuming training from iteration {first_iter}")
+            # Must come AFTER load_ply: load_ply rebinds _xyz/_scaling/... to fresh
+            # nn.Parameters, so an optimizer built before it would still be holding the
+            # tensors create_from_pcd made and would silently train nothing.
+            gaussians.training_setup(opt)
         else:
             (model_params, first_iter) = torch.load(checkpoint)
-            gaussians.restore(model_params, opt)
+            gaussians.restore(model_params, opt)   # calls training_setup itself
+    else:
+        gaussians.training_setup(opt)
 
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -83,26 +88,64 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
         render_pkg = render(viewpoint_cam, gaussians, pipe, background)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
-        
+
+        # DIAG (DIAG_TILES=1): estimate the tile-instance total the rasterizer is about to
+        # sum into a uint32. num_rendered is read back as a signed int in rasterizer_impl.cu,
+        # so crossing 2**31 undersizes the binning buffer and duplicateWithKeys writes OOB.
+        if os.environ.get("DIAG_TILES"):
+            with torch.no_grad():
+                gx = (int(viewpoint_cam.image_width) + 15) // 16
+                gy = (int(viewpoint_cam.image_height) + 15) // 16
+                r = radii.to(torch.int64)
+                # per-splat span in tiles, clamped to the grid exactly as getRect does
+                tx = torch.clamp(torch.div(2 * r, 16, rounding_mode='floor') + 2, max=gx)
+                ty = torch.clamp(torch.div(2 * r, 16, rounding_mode='floor') + 2, max=gy)
+                tiles = torch.where(r > 0, tx * ty, torch.zeros_like(r)).sum().item()
+                frac = tiles / 2**31
+                rmax, rmin = int(r.max()), int(r.min())
+                n_neg = int((radii < 0).sum())          # negative => (int) cast already overflowed
+                n_huge = int((r > 10_000_000).sum())    # absurd for a 1245x825 frame
+                if n_neg or rmax > 2**30:
+                    tqdm.write("[DIAG {}] *** NEGATIVE/NEAR-OVERFLOW RADIUS *** n_neg={} max={} ({:.2f}x INT_MAX)".format(
+                        iteration, n_neg, rmax, rmax / 2**31))
+                if iteration % 50 == 0 or n_neg:
+                    tqdm.write("[DIAG {}] pts={} tiles={:,} ({:.2%} of 2^31) r_max={} r_min={} n_neg={} n_huge={}".format(
+                        iteration, r.numel(), tiles, frac, rmax, rmin, n_neg, n_huge))
+
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
         current_psnr = psnr(image, gt_image).mean().double()
         
         # regularization
-        lambda_normal = opt.lambda_normal if iteration > 7000 else 0.0
+        if iteration <= opt.normal_from_iter:
+            lambda_normal = 0.0
+        elif opt.normal_ramp_iters > 0:
+            ramp = min(1.0, (iteration - opt.normal_from_iter) / float(opt.normal_ramp_iters))
+            lambda_normal = opt.lambda_normal * ramp
+        else:
+            lambda_normal = opt.lambda_normal
+        if opt.normal_until_iter > 0 and iteration > opt.normal_until_iter:
+            lambda_normal = 0.0
         lambda_dist = opt.lambda_dist if iteration > 3000 else 0.0
 
         rend_dist = render_pkg["rend_dist"]
         rend_normal  = render_pkg['rend_normal']
         surf_normal = render_pkg['surf_normal']
         normal_error = (1 - (rend_normal * surf_normal).sum(dim=0))[None]
-        normal_loss = lambda_normal * (normal_error).mean()
+        if getattr(opt, 'normal_mask_alpha', 0.0) > 0.0:
+            # Only supervise normals where there is a surface. Empty pixels score
+            # normal_error = 1 and can only be "fixed" by filling them with splats.
+            mask = (render_pkg['rend_alpha'] > opt.normal_mask_alpha).float().detach()
+            normal_loss = lambda_normal * (normal_error * mask).sum() / mask.sum().clamp_min(1.0)
+        else:
+            normal_loss = lambda_normal * (normal_error).mean()
         dist_loss = lambda_dist * (rend_dist).mean()
 
         edge_loss = torch.tensor(0.0, device="cuda")
         if getattr(opt, 'lambda_contrast_edge', 0.0) > 0.0:
-            edge_loss = contrast_edge_loss(image, gt_image)
+            edge_loss = contrast_edge_loss(image, gt_image,
+                                           pad_mode=getattr(dataset, 'border_pad_mode', 'zero'))
             contrast_edge_term = opt.lambda_contrast_edge * edge_loss
         else:
             contrast_edge_term = 0.0
@@ -141,10 +184,37 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if getattr(opt, 'lambda_contrast_edge', 0.0) > 0.0:
                     tb_writer.add_scalar('train_loss_patches/contrast_edge_loss', ema_edge_for_log, iteration)
 
+                # Population health: catches runaway scale/opacity/beta while it is happening
+                # instead of at the end, in the viewer.
+                if iteration % 100 == 0:
+                    scaling = gaussians.get_scaling
+                    max_scale = scaling.max(dim=1).values
+                    aniso = max_scale / scaling.min(dim=1).values.clamp_min(1e-12)
+                    tb_writer.add_scalar('health/max_scale', max_scale.max().item(), iteration)
+                    tb_writer.add_scalar('health/n_oversized',
+                                         (max_scale > 0.1 * scene.cameras_extent).sum().item(), iteration)
+                    tb_writer.add_scalar('health/max_aniso', aniso.max().item(), iteration)
+                    beta = gaussians.get_beta
+                    tb_writer.add_scalar('health/max_beta', beta.max().item(), iteration)
+                    tb_writer.add_scalar('health/min_beta', beta.min().item(), iteration)
+                    tb_writer.add_scalar('health/n_beta_lt1', (beta < 1.0).sum().item(), iteration)
+                    tb_writer.add_scalar('health/max_opacity_raw', gaussians._opacity.max().item(), iteration)
+                    tb_writer.add_scalar('health/mean_opacity', gaussians.get_opacity.mean().item(), iteration)
+
 
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
+                # Cull before writing, not after: saving happens earlier in the loop than
+                # the late prune, so otherwise the artifact carries a whole prune interval
+                # of unpruned regrowth -- enough to put 50x-threshold splats in the file
+                # even though the training population was under control.
+                if opt.late_prune_interval > 0 and iteration >= opt.densify_until_iter:
+                    n_pruned = gaussians.prune_late(opt.late_prune_opacity, scene.cameras_extent,
+                                                    opt.late_prune_size_factor, opt.late_prune_aniso)
+                    if n_pruned:
+                        tqdm.write("[ITER {}] pre-save prune removed {} Gaussians".format(
+                            iteration, n_pruned))
                 scene.save(iteration)
 
 
@@ -160,10 +230,41 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
 
+            else:
+                if opt.late_prune_interval > 0 and iteration % opt.late_prune_interval == 0:
+                    n_pruned = gaussians.prune_late(opt.late_prune_opacity, scene.cameras_extent,
+                                                    opt.late_prune_size_factor, opt.late_prune_aniso)
+                    if n_pruned:
+                        tqdm.write("[ITER {}] late prune removed {} Gaussians -> {}".format(
+                            iteration, n_pruned, len(gaussians.get_xyz)))
+                    if tb_writer is not None:
+                        tb_writer.add_scalar('late_prune/removed', n_pruned, iteration)
+
+                if opt.late_split_interval > 0 and iteration % opt.late_split_interval == 0:
+                    n_split = gaussians.split_oversized(scene.cameras_extent,
+                                                        opt.late_split_size_factor,
+                                                        beta_reset=opt.late_split_beta_reset)
+                    if n_split:
+                        tqdm.write("[ITER {}] late split subdivided {} oversized Gaussians -> {}".format(
+                            iteration, n_split, len(gaussians.get_xyz)))
+                    if tb_writer is not None:
+                        tb_writer.add_scalar('late_prune/split', n_split, iteration)
+
             # Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
+
+                # Projection step: beta below 1 inverts the kernel, above ~64 overflows
+                # powf(rho, beta/2 - 1) in the backward. Neither is a state we want to
+                # reach by gradient descent.
+                if opt.beta_clamp_max > 0:
+                    gaussians.clamp_beta(opt.beta_clamp_min, opt.beta_clamp_max)
+
+                if opt.late_clamp_scale > 0 and iteration >= opt.densify_until_iter:
+                    n_clamped = gaussians.clamp_scaling(opt.late_clamp_scale * scene.cameras_extent)
+                    if tb_writer is not None and iteration % 100 == 0:
+                        tb_writer.add_scalar('late_prune/clamped', n_clamped, iteration)
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))

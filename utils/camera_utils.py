@@ -51,7 +51,8 @@ def loadCam(args, id, cam_info, resolution_scale):
 
     sharpen_factor = getattr(args, 'sharpen_factor', 0.0)
     if sharpen_factor > 0.0:
-        gt_image = apply_sharpening(gt_image, factor=sharpen_factor)
+        gt_image = apply_sharpening(gt_image, factor=sharpen_factor,
+                                    pad_mode=getattr(args, 'border_pad_mode', 'zero'))
 
     return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 
                   FoVx=cam_info.FovX, FoVy=cam_info.FovY, 

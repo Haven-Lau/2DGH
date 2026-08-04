@@ -41,9 +41,20 @@ class GaussianModel:
         self.rotation_activation = torch.nn.functional.normalize
 
 
-    def __init__(self, sh_degree : int):
+    def __init__(self, sh_degree : int, beta_param : str = "direct"):
+        # beta_param selects what _beta actually holds:
+        #   "direct" - _beta is beta itself (original behaviour).
+        #   "inv"    - _beta is gamma = 1/beta. The kernel's support radius is
+        #              c(beta) = (2*ln(255*opa))^(1/beta), so ln(c) is *linear* in
+        #              gamma. A constant Adam step therefore moves the footprint by
+        #              a constant factor anywhere in the range, instead of by 0.0005
+        #              sigma at beta=8 and 11.7 sigma at beta=0.5. gamma also never
+        #              needs to cross zero to reach any valid beta, so the kernel
+        #              cannot invert the way raw beta can.
+        assert beta_param in ("direct", "inv"), beta_param
+        self.beta_param = beta_param
         self.active_sh_degree = 0
-        self.max_sh_degree = sh_degree  
+        self.max_sh_degree = sh_degree
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
         self._features_rest = torch.empty(0)
@@ -119,8 +130,31 @@ class GaussianModel:
     
     @property
     def get_beta(self):
+        if self.beta_param == "inv":
+            # Safety net only; the projection step keeps gamma in [1/max, 1/min].
+            return 1.0 / self._beta.clamp_min(1e-4)
         return self._beta
-    
+
+    def beta_to_raw(self, beta):
+        """beta -> whatever _beta stores under the current parameterization."""
+        if self.beta_param == "inv":
+            return 1.0 / torch.clamp(beta, min=1e-4)
+        return beta
+
+    def raw_to_beta(self, raw):
+        """Inverse of beta_to_raw. Both are involutions in "inv" mode."""
+        if self.beta_param == "inv":
+            return 1.0 / torch.clamp(raw, min=1e-4)
+        return raw
+
+    def clamp_beta(self, min_beta, max_beta):
+        """Project onto beta in [min_beta, max_beta], whichever space _beta lives in."""
+        if self.beta_param == "inv":
+            self._beta.data.clamp_(1.0 / max_beta, 1.0 / min_beta)
+        else:
+            self._beta.data.clamp_(min_beta, max_beta)
+
+
     def get_covariance(self, scaling_modifier = 1):
         return self.covariance_activation(self.get_xyz, self.get_scaling, scaling_modifier, self._rotation)
 
@@ -143,7 +177,7 @@ class GaussianModel:
         rots = torch.rand((fused_point_cloud.shape[0], 4), device="cuda")
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
-        betas = torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 2.0
+        betas = self.beta_to_raw(torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda") * 2.0)
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -164,7 +198,12 @@ class GaussianModel:
             {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
             {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
-            {'params': [self._beta], 'lr': training_args.beta_lr, "name": "beta"},
+            # gamma spans [1/64, 1] where beta spans [1, 64], so the two modes need
+            # different step sizes. beta_gamma_lr is anchored to match the geometric
+            # effect of beta_lr at beta = 2, the initialisation value.
+            {'params': [self._beta],
+             'lr': (training_args.beta_gamma_lr if self.beta_param == "inv"
+                    else training_args.beta_lr), "name": "beta"},
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
             {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
@@ -206,7 +245,9 @@ class GaussianModel:
         f_dc = self._features_dc.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
         f_rest = self._features_rest.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
         opacities = self._opacity.detach().cpu().numpy()
-        betas = self._beta.detach().cpu().numpy()
+        # The PLY always carries beta itself, so viewers, diagnose_beta_blobs.py and
+        # PLYs from either parameterization stay mutually readable.
+        betas = self.raw_to_beta(self._beta.detach()).cpu().numpy()
         scale = self._scaling.detach().cpu().numpy()
         rotation = self._rotation.detach().cpu().numpy()
 
@@ -265,11 +306,14 @@ class GaussianModel:
         self._features_dc = nn.Parameter(torch.tensor(features_dc, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(torch.tensor(features_extra, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
-        self._beta = nn.Parameter(torch.tensor(betas, dtype=torch.float, device="cuda").requires_grad_(True))
+        self._beta = nn.Parameter(self.beta_to_raw(
+            torch.tensor(betas, dtype=torch.float, device="cuda")).requires_grad_(True))
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
 
         self.active_sh_degree = self.max_sh_degree
+        # Sized to the loaded cloud, not whatever create_from_pcd left behind.
+        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
     def replace_tensor_to_optimizer(self, tensor, name):
         optimizable_tensors = {}
@@ -423,6 +467,88 @@ class GaussianModel:
         self.prune_points(prune_mask)
 
         torch.cuda.empty_cache()
+
+    def prune_late(self, min_opacity, extent, size_factor=0.1, aniso_max=0.0):
+        """Cull transparent / oversized / needle-like Gaussians outside the densification window.
+
+        densify_and_prune stops running at densify_until_iter, and with it every cull in the
+        model. Anything that inflates after that point is permanent, which is how metre-scale
+        surfels end up in a scene whose radius is a few units. Returns the number pruned.
+        """
+        scaling = self.get_scaling
+        prune_mask = torch.zeros((self._xyz.shape[0],), dtype=torch.bool, device="cuda")
+        if min_opacity > 0:
+            # Off by default: past densify_until_iter there is no densification left to
+            # refill what this removes, and dark regions built from stacks of low-opacity
+            # splats go transparent when it fires.
+            prune_mask = torch.logical_or(prune_mask, (self.get_opacity < min_opacity).squeeze())
+        if size_factor > 0:
+            prune_mask = torch.logical_or(prune_mask,
+                                          scaling.max(dim=1).values > size_factor * extent)
+        if aniso_max > 0:
+            ratio = scaling.max(dim=1).values / scaling.min(dim=1).values.clamp_min(1e-12)
+            prune_mask = torch.logical_or(prune_mask, ratio > aniso_max)
+
+        n_pruned = int(prune_mask.sum())
+        if n_pruned > 0:
+            self.prune_points(prune_mask)
+            torch.cuda.empty_cache()
+        return n_pruned
+
+    def clamp_scaling(self, max_scale):
+        """Bound surfel size in place instead of deleting the offender.
+
+        Keeps the splat (and its coverage) while denying the runaway, so unlike
+        prune_late this cannot open a hole in the reconstruction. Returns how many
+        were actually clamped.
+        """
+        limit = np.log(max_scale)
+        with torch.no_grad():
+            n_over = int((self._scaling > limit).any(dim=1).sum())
+            if n_over:
+                self._scaling.data.clamp_(max=float(limit))
+        return n_over
+
+    def split_oversized(self, extent, size_factor=0.1, N=2, beta_reset=0.0):
+        """Subdivide oversized surfels rather than culling them.
+
+        Selection is by size, not gradient - these splats are gradient-starved by
+        construction, which is why normal densification never touches them. Split
+        geometry matches densify_and_split: offsets stay in the surfel plane.
+        """
+        scaling = self.get_scaling
+        selected_pts_mask = scaling.max(dim=1).values > size_factor * extent
+        n_split = int(selected_pts_mask.sum())
+        if n_split == 0:
+            return 0
+
+        stds = scaling[selected_pts_mask].repeat(N, 1)
+        stds = torch.cat([stds, 0 * torch.ones_like(stds[:, :1])], dim=-1)
+        means = torch.zeros_like(stds)
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N, 1, 1)
+
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+        new_scaling = self.scaling_inverse_activation(scaling[selected_pts_mask].repeat(N, 1) / (0.8 * N))
+        new_rotation = self._rotation[selected_pts_mask].repeat(N, 1)
+        new_features_dc = self._features_dc[selected_pts_mask].repeat(N, 1, 1)
+        new_features_rest = self._features_rest[selected_pts_mask].repeat(N, 1, 1)
+        new_opacity = self._opacity[selected_pts_mask].repeat(N, 1)
+        new_beta = self._beta[selected_pts_mask].repeat(N, 1)
+        if beta_reset > 0 and self.beta_param == "inv":
+            # Capping beta at beta_reset is a lower bound on gamma = 1/beta.
+            new_beta = new_beta.clamp(min=1.0 / beta_reset)
+        elif beta_reset > 0:
+            # A high beta makes the kernel a top-hat, whose interior carries no gradient.
+            # Children inheriting it would be just as unoptimizable as the parent.
+            new_beta = new_beta.clamp(max=beta_reset)
+
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest,
+                                   new_opacity, new_scaling, new_rotation, new_beta)
+        prune_filter = torch.cat((selected_pts_mask,
+                                  torch.zeros(N * n_split, device="cuda", dtype=bool)))
+        self.prune_points(prune_filter)
+        return n_split
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter], dim=-1, keepdim=True)

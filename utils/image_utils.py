@@ -60,7 +60,7 @@ def render_net_image(render_pkg, render_items, render_mode, camera):
         net_image = colormap(net_image)
     return net_image
 
-def apply_sharpening(image_tensor, factor=1.0):
+def apply_sharpening(image_tensor, factor=1.0, pad_mode='zero'):
     """
     Applies sharpening filter to an image tensor of shape [C, H, W] or [B, C, H, W] in [0, 1] range.
     """
@@ -78,7 +78,10 @@ def apply_sharpening(image_tensor, factor=1.0):
     ], dtype=torch.float32, device=img.device).view(1, 1, 3, 3)
     kernel = kernel.repeat(channels, 1, 1, 1)
 
-    sharpened = F.conv2d(img, kernel, padding=1, groups=channels)
+    if pad_mode == 'zero':
+        sharpened = F.conv2d(img, kernel, padding=1, groups=channels)
+    else:
+        sharpened = F.conv2d(F.pad(img, (1, 1, 1, 1), mode=pad_mode), kernel, groups=channels)
     sharpened = torch.clamp(sharpened, 0.0, 1.0)
 
     return sharpened.squeeze(0) if is_3d else sharpened
