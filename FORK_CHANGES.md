@@ -1,9 +1,24 @@
 # Changes in this fork
 
-This branch (`2dgs_neg`) sits on top of upstream 2D Gaussian Splatting plus
-community README additions (merge-base `335ad61`). Everything below is local
-work, spanning three commits (`63cd8e1`, `2d6225c`, `8e50bdc`, 2026-07-28 to
-2026-07-31) plus uncommitted work described at the end.
+This is `2dgs_beta` — the curated, "keep this working" branch. It's forked
+from `2dgs_exploration` (itself layered on `2dgs_neg` and upstream 2D
+Gaussian Splatting plus community README additions, merge-base `335ad61`)
+and carries everything needed to train and render the learnable
+per-Gaussian shape exponent β (generalized exponential / GEF kernel) on
+2DGS, fully committed. It deliberately drops:
+
+- the one-time investigation sweep scripts (`run_eval_sweep.sh`,
+  `run_fix_sweep.sh`, `run_needle_ablation.sh`, `run_nonormal_sweep.sh`,
+  `run_ramp_sweep.sh`, `run_config_matrix.sh`) that produced the data
+  behind [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md),
+- the standalone subtractive "negative Gaussian" research prototype (§2
+  below — never merged into the CUDA pipeline, orthogonal to β),
+- and one-off ad hoc verification scripts (`test_beta.py`, `verify_beta.py`,
+  `test_opts.py`, `test_contrast_edge_sharpening.py`,
+  `test_scene_sharpen_loading.py`).
+
+All of the above still live on `2dgs_exploration`, which is the full
+research history this branch was distilled from.
 
 ## 1. Learnable per-Gaussian shape exponent β (production feature)
 
@@ -16,8 +31,11 @@ the way through the real training/rendering pipeline, not just prototyped:
 - **CUDA rasterizer** (`submodules/diff-surfel-rasterization`): forward and
   backward kernels evaluate and backprop through β
   (`cuda_rasterizer/forward.cu:401` and friends: `alpha = opacity * exp(-0.5 *
-  rho^(beta/2))`). **Currently uncommitted in the submodule** — see
-  "Uncommitted / unfinished work" below.
+  rho^(beta/2))`). Committed in the submodule (`5b50d96`, "Add learnable
+  per-Gaussian shape exponent (beta) and Hermite kernel support"), plus a
+  follow-up commit adding the `CLAMP_AWARE_ALPHA_GRAD` / `BETA_AWARE_CUTOFF`
+  toggles in `config.h` (both off by default on this branch — see §8b/§4 of
+  [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) for why).
 - [`scene/gaussian_model.py`](scene/gaussian_model.py) — `_beta` added as a
   full optimizable parameter: init, densify/split/clone, prune, PLY save/load
   (with a backward-compatible default of `2.0` for PLYs with no `beta`
@@ -26,35 +44,48 @@ the way through the real training/rendering pipeline, not just prototyped:
   `betas=pc.get_beta` into the rasterizer call.
 - [`arguments/__init__.py`](arguments/__init__.py) — `beta_lr` hyperparameter.
 - Validated by training `nerf_synthetic/chair` for 15,000 iterations
-  end-to-end (see [`2d_beta_summary.md`](2d_beta_summary.md)).
+  end-to-end, and by the full `nerf_synthetic` sweeps in
+  [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) (the training
+  journal for that first run, `2d_beta_summary.md`, is exploration-only —
+  see `2dgs_exploration`).
 - Trained β is genuinely non-trivial on some runs (e.g.
   `output/hotdog_beta_0-04_0-25`: mean 3.19, range 1.10–11.47) but exactly
   `2.0` everywhere on others (`chair_15k`, `lego_2dgs_beta`) — those runs never
   actually pushed β away from standard Gaussian, so β rendering is a no-op on
   them.
 
-## 2. Subtractive "negative Gaussian" splatting (2D research prototype)
+Nothing in the raw kernel stops β from going negative, which inverts it —
+transparent core, opaque everywhere else out to the cull radius:
+
+![Negative β inverts the kernel: transparent core, opaque halo, growing with |β|](beta-bug-screenshots/1.png)
+
+`--beta_clamp_min/max` (default `1.0`/`64.0`, **on by default**) exists
+specifically to keep training from reaching this region — see
+[`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) §1 for how this
+shows up in real trained scenes (lego, drums) and §8c for `--beta_param inv`,
+a reparameterization that makes the negative region structurally
+unreachable rather than clamped after the fact.
+
+## 2. Subtractive "negative Gaussian" splatting (2D research prototype, not on this branch)
 
 A standalone, non-CUDA research track exploring **paired positive/negative
 Gaussians** (`α = max(0, G+ − ΣG−)`) to carve sharp edges/holes without
-needle-thin splats. Kept separate from the β work above — this branch
-(`2dgs_neg`) never merged the subtractive work into the CUDA pipeline; it's
-2D-only prototyping.
+needle-thin splats. Kept separate from the β work above — never merged into
+the CUDA pipeline; it's 2D-only prototyping. **The source and planning docs
+for this live only on `2dgs_exploration`**, not on `2dgs_beta`.
 
-- [`subtractive_2d_prototype.py`](subtractive_2d_prototype.py) (1566 lines) —
+- `subtractive_2d_prototype.py` (1566 lines) —
   v1: G+ paired with K=4 subtractor slots, gradient-driven spawning, periodic
   pruning, live web dashboard on port 8080.
-- [`subtractive_2d_v2.py`](subtractive_2d_v2.py) (1320 lines) — v2: **removed
+- `subtractive_2d_v2.py` (1320 lines) — v2: **removed
   the subtractors** to isolate whether learnable β alone fixes real-photo
   fitting (subtraction destabilized alpha blending on photographic textures
   like `astronaut`/`coffee`/`camera`).
-- Results in [`2dnegs_experiments.md`](2dnegs_experiments.md): +3.2 dB PSNR
+- Results in `2dnegs_experiments.md`: +3.2 dB PSNR
   over standard 2DGS on synthetic shapes, plus a chronological log of
   "error structure tensor" spawning, aspect-ratio fixes, and a 50x speedup
   pass on the prototype's PyTorch loop.
-- Planning docs: [`2dnegs.md`](2dnegs.md),
-  [`2dnegs_implementation_plan.md`](2dnegs_implementation_plan.md),
-  [`v2_summary.md`](v2_summary.md).
+- Planning docs: `2dnegs.md`, `2dnegs_implementation_plan.md`, `v2_summary.md`.
 - **Not ported into the 3D CUDA rasterizer** — the docs list this explicitly
   as the next step, not yet taken.
 
@@ -90,9 +121,28 @@ needle-thin splats. Kept separate from the β work above — this branch
 - [`render_orbit_frames.py`](render_orbit_frames.py),
   [`render_sharpen_comparison.py`](render_sharpen_comparison.py) — auxiliary
   render/comparison scripts.
-- `test_beta.py`, `verify_beta.py`, `test_contrast_edge_sharpening.py`,
-  `test_scene_sharpen_loading.py`, `test_opts.py` — verification scripts for
-  the β and sharpening features.
+- `scripts/` — reusable β/giant-splat diagnostic tools, run as
+  `python scripts/<name>.py ...` from the repo root:
+  - [`scripts/splat_stats.py`](scripts/splat_stats.py) — per-splat
+    contribution/blame via autograd, leave-one-out ΔPSNR.
+  - [`scripts/diagnose_beta_blobs.py`](scripts/diagnose_beta_blobs.py) —
+    β/size/anisotropy distributions across a run's checkpoints.
+  - [`scripts/prune_giants.py`](scripts/prune_giants.py) — strips oversized
+    splats out of a trained PLY, no retraining.
+  - [`scripts/validate_prune_rule.py`](scripts/validate_prune_rule.py) —
+    scores candidate prune rules against held-out PSNR.
+  - [`scripts/render_worst_sbs.py`](scripts/render_worst_sbs.py) — GT |
+    render | error side-by-sides for the worst-scoring views.
+  - [`scripts/beta_line_experiment.py`](scripts/beta_line_experiment.py),
+    [`scripts/beta_line_compare.py`](scripts/beta_line_compare.py) —
+    synthetic PLY of splats differing only in β, isolates kernel/footprint
+    behaviour with no training involved.
+
+  See [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) §7 for what
+  each one is for. The one-time investigation sweep scripts these tools
+  supported (`run_eval_sweep.sh`, `run_fix_sweep.sh`, etc.) and the ad hoc
+  verification scripts (`test_beta.py`, `verify_beta.py`, ...) are
+  exploration-only — see `2dgs_exploration`.
 
 ## 5. `compress_splat.py` — compression for the web viewer
 
@@ -115,12 +165,29 @@ PLY decoder with exact splat-count preservation before being wired into the
 viewer. The original `.ply` is untouched — `.bgsz` is an additional artifact
 for upload, not a replacement.
 
-## Uncommitted / unfinished work
+## Status on this branch
 
-- The CUDA kernel changes that actually implement β
-  (`cuda_rasterizer/backward.cu`, `forward.cu`, `rasterizer_impl.cu`, etc., ~430
-  lines) live **uncommitted** inside the `diff-surfel-rasterization`
-  submodule, plus an untracked `cuda_rasterizer/hermite.h` stub — neither is
-  currently safe against a stray `git submodule` reset or a fresh clone.
-- `submodules/simple-knn` is untracked/reinitialized locally, not pinned.
-- `compress_splat.py` (this session's addition) is untracked in git.
+Everything above is fully committed — no stray uncommitted submodule state,
+no untracked stubs:
+
+- `submodules/diff-surfel-rasterization` is pinned to a commit that includes
+  the β/Hermite forward+backward kernels (`5b50d96`) plus the
+  `CLAMP_AWARE_ALPHA_GRAD`/`BETA_AWARE_CUTOFF` config.h toggles, both
+  reverted to `0` (off, matching upstream/stock behaviour) on this branch —
+  see [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) §4 and §8b.
+- `submodules/simple-knn` is pinned normally (`f155ec0`); it can *look*
+  dirty in `git status` because that repo's own build leaves untracked
+  `build/`/`*.egg-info` litter inside itself, but the gitlink itself never
+  moves.
+- `compress_splat.py`, `web_viewer.py`, `run_colmap.py` and the rest of §4
+  are tracked, ordinary files.
+
+After pulling/checking out this branch, rebuild the rasterizer extension —
+setuptools keys off `.cu` file timestamps and does not track header-only
+changes like `config.h`, so a stale `pip install` can silently reuse old
+objects:
+
+```bash
+rm -rf submodules/diff-surfel-rasterization/build
+pip install --no-build-isolation -e submodules/diff-surfel-rasterization
+```

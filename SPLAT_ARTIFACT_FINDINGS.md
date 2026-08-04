@@ -1,7 +1,15 @@
 # Giant / blob splat artifacts in 2DGS+β — what we found
 
-Investigation log, branch `2dgs_exploration`, 2026-08-01/02. Written for someone picking
-this up cold. Plain language, findings first, dead ends clearly marked.
+Investigation log, originally written on `2dgs_exploration`, 2026-08-01/02, kept in sync
+on `2dgs_beta`. Written for someone picking this up cold. Plain language, findings first,
+dead ends clearly marked.
+
+This copy describes the fixes as shipped on `2dgs_beta` (all committed — see
+[`FORK_CHANGES.md`](FORK_CHANGES.md) "Status on this branch"). The one-time sweep
+scripts that produced the data below (`run_eval_sweep.sh`, `run_fix_sweep.sh`,
+`run_needle_ablation.sh`, `run_nonormal_sweep.sh`, `run_config_matrix.sh`,
+`run_ramp_sweep.sh`) and the subtractive negative-Gaussian research track are
+`2dgs_exploration`-only.
 
 ---
 
@@ -17,6 +25,10 @@ tested had both:
 - **Inverted blobs** — splats whose `β` went **negative**. The kernel is
   `exp(-0.5 · ρ^(β/2))`, so a negative β flips it inside out: transparent in the middle,
   opaque everywhere out to the culling radius. Seen in lego and drums.
+
+![Stock-rasterizer render of a single splat across negative and small-positive β: the
+kernel inverts to a solid disc at β<0, and gets a sharper cusp as β→0.5 from above
+](beta-bug-screenshots/1.png)
 
 Four of the eight nerf_synthetic scenes (chair, ficus, hotdog, materials) barely get
 either.
@@ -245,7 +257,9 @@ alone.
 
 ## 6. Code changes on this branch
 
-All in `2dgs_exploration`, **uncommitted**.
+All committed. `2dgs_beta` carries the flags, fixes and TensorBoard scalars below;
+`2dgs_exploration` additionally has the one-time sweep scripts that produced the data
+in this document (§7).
 
 **Bug fixes (keep):**
 - `train.py` — `training_setup()` now runs *after* `load_ply()`. Previously resuming from
@@ -276,24 +290,32 @@ All in `2dgs_exploration`, **uncommitted**.
 **TensorBoard `health/*` scalars** added: `max_scale`, `n_oversized`, `max_aniso`,
 `max_beta`, `min_beta`, `n_beta_lt1`, `max_opacity_raw`, `mean_opacity`.
 
-**Rasterizer:** `CLAMP_AWARE_ALPHA_GRAD` in `cuda_rasterizer/config.h`. Currently set to
-**1** and the installed build is non-stock. It does nothing measurable — **revert to 0 and
-rebuild** unless a reason appears.
+**Rasterizer:** `CLAMP_AWARE_ALPHA_GRAD` in `cuda_rasterizer/config.h`. It does nothing
+measurable (226.08 vs 184.95 max_scale — worse, not better) — **on `2dgs_beta` it is
+reverted to 0** (stock behaviour). `2dgs_exploration`'s installed build predates that
+revert and has it at 1; if you rebuild there and want to compare, flip it back
+knowingly.
 
 ---
 
 ## 7. Tools
 
+On `2dgs_beta` the reusable diagnostic scripts live in `scripts/`, run as
+`python scripts/<name>.py ...` from the repo root. The two sweep drivers are
+`2dgs_exploration`-only (they produced the data in §8, not something you need to
+re-run to use β).
+
 | script | what it does |
 |---|---|
-| `diagnose_beta_blobs.py` | β / size / anisotropy distributions across a run's checkpoints; flags oversized splats and prints the worst offenders |
-| `splat_stats.py` | per-splat contribution and blame via autograd (no CUDA change needed); leave-one-out ΔPSNR |
-| `validate_prune_rule.py` | scores candidate prune rules built from train statistics against held-out PSNR |
-| `prune_giants.py` | strips oversized splats out of a trained PLY, no retraining |
-| `run_eval_sweep.sh` | trains all 8 scenes with `--eval` + dumps stats |
-| `run_needle_ablation.sh` | the original 4-arm ablation on ship |
-| `beta_line_experiment.py` | synthetic PLY of N splats in a row differing only in β, rendered from 4 angles — isolates kernel/footprint behaviour with no training involved (`--betas`, `--tag`, `--outdir`) |
-| `beta_line_compare.py` | stacks two `beta_line_experiment.py` output dirs into before/after sheets |
+| `scripts/diagnose_beta_blobs.py` | β / size / anisotropy distributions across a run's checkpoints; flags oversized splats and prints the worst offenders |
+| `scripts/splat_stats.py` | per-splat contribution and blame via autograd (no CUDA change needed); leave-one-out ΔPSNR |
+| `scripts/validate_prune_rule.py` | scores candidate prune rules built from train statistics against held-out PSNR |
+| `scripts/prune_giants.py` | strips oversized splats out of a trained PLY, no retraining |
+| `scripts/render_worst_sbs.py` | GT \| render \| abs-error side-by-sides for the worst-scoring views, scored with nerfbaselines' PSNR/SSIM/LPIPS |
+| `scripts/beta_line_experiment.py` | synthetic PLY of N splats in a row differing only in β, rendered from 4 angles — isolates kernel/footprint behaviour with no training involved (`--betas`, `--tag`, `--outdir`) |
+| `scripts/beta_line_compare.py` | stacks two `beta_line_experiment.py` output dirs into before/after sheets |
+| `run_eval_sweep.sh` *(2dgs_exploration only)* | trains all 8 scenes with `--eval` + dumps stats |
+| `run_needle_ablation.sh` *(2dgs_exploration only)* | the original 4-arm ablation on ship |
 
 All need the `2dgs` conda env: `/home/nero/miniconda3/envs/2dgs/bin/python`.
 
@@ -365,9 +387,10 @@ a low-β splat rendered by `train.py` and the same splat in the web viewer no lo
 same footprint. Compare the two only via `beta_line_experiment.py` with `BETA_AWARE_CUTOFF`
 on, or accept that CUDA is the one that is wrong.
 
-Reproduce with `beta_line_experiment.py`: N splats in a row, identical but for β.
+Reproduce with `scripts/beta_line_experiment.py`: N splats in a row, identical but for β.
 `output/beta_line/{before,after,negative}`. Negative β inverts the kernel outright —
-transparent core, fully opaque everywhere else, filling the whole footprint.
+transparent core, fully opaque everywhere else, filling the whole footprint (same
+mechanism as the §1 screenshot above).
 
 ### Prototype fix (forward only, OFF)
 
@@ -375,6 +398,16 @@ transparent core, fully opaque everywhere else, filling the whole footprint.
 `beta_cutoff(β, opa)` capped at `MAX_CUTOFF 12.0`, and renormalizes the kernel to compact
 support at that same boundary so it reaches exactly zero instead of being truncated.
 Verified visually: removes the squares at every β and every camera angle.
+
+Single view (`face_on`), stock `cutoff=3.0` vs beta-aware cutoff + compact support —
+the low-β columns go from a hard-edged square to a smooth, correctly-sized disc:
+
+![Before/after beta-aware cutoff, face-on view, β=0.25..8](beta-bug-screenshots/2.png)
+
+Holds across camera angles (`face_on`, `elev30`, `elev60`, `az35`) — the squares aren't
+an artifact of one viewing direction:
+
+![Before/after beta-aware cutoff across four camera angles](beta-bug-screenshots/3.png)
 
 ⚠️ **Do not train with it.** `backward.cu` still reconstructs the un-windowed
 `G = exp(-0.5*rho^(β/2))`, so forward and backward disagree and gradients are wrong.
