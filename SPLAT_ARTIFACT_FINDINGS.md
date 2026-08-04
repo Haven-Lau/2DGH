@@ -269,6 +269,15 @@ in this document (§7).
 - `scene/gaussian_model.py` — `load_ply` now resizes `max_radii2D`.
 - `train.py` — pruning happens before `scene.save()`, so saved PLYs don't carry a whole
   prune interval of regrowth.
+- `cuda_rasterizer/forward.cu` + `rasterizer_impl.cu` — bound the AABB radius before the
+  `(int)` cast, signed rect arithmetic, `num_rendered < 0` backstop. Fixes the intermittent
+  `illegal memory access` crash (and the driver TDR / host reboot it caused) on mipnerf360.
+  **See §8d** — the traceback blames `point_utils.py`, which is innocent. Uncommitted as of
+  2026-08-04; needs a clean rebuild to take effect.
+
+**Diagnostics:**
+- `train.py` — `DIAG_TILES=1` env var prints per-iteration `r_max` / `n_neg` / tile-instance
+  totals. Off and free by default. Keep it: it is the only way to see §8d coming.
 
 **New options (all default to original behaviour unless noted):**
 
@@ -290,11 +299,14 @@ in this document (§7).
 **TensorBoard `health/*` scalars** added: `max_scale`, `n_oversized`, `max_aniso`,
 `max_beta`, `min_beta`, `n_beta_lt1`, `max_opacity_raw`, `mean_opacity`.
 
-**Rasterizer:** `CLAMP_AWARE_ALPHA_GRAD` in `cuda_rasterizer/config.h`. It does nothing
-measurable (226.08 vs 184.95 max_scale — worse, not better) — **on `2dgs_beta` it is
-reverted to 0** (stock behaviour). `2dgs_exploration`'s installed build predates that
-revert and has it at 1; if you rebuild there and want to compare, flip it back
-knowingly.
+**Rasterizer, three `config.h` toggles:**
+- `CLAMP_AWARE_ALPHA_GRAD` — does nothing measurable (226.08 vs 184.95 max_scale — worse,
+  not better) — **off** (stock behaviour). `2dgs_exploration`'s installed build predates
+  that revert and has it at 1; if you rebuild there and want to compare, flip it back
+  knowingly.
+- `BETA_AWARE_CUTOFF` — **on**, training-safe. Fixes the footprint-truncation bug in §8b.
+- `BETA_COMPACT_SUPPORT` — **off**, render-only (needs a `backward.cu` change to be
+  trainable). See §8b.
 
 ---
 
@@ -379,49 +391,74 @@ tighter (rho 8 vs 9). High β is not clipped in either renderer — at β=64 the
 
 **The spark side is fixed** (2026-08-04) — `../spark/FORK_CHANGES.md` §1b, plan and
 implementation notes in `../spark/BETA_FOOTPRINT_FIX_PLAN.md`. Spark is a viewer with no
-backward pass, so unlike the CUDA prototype below a forward fix there was the whole job:
-`betaStdDev()` sizes the quad from β (capped at 12σ), `betaFalloffCompact()` renormalizes
-the kernel to reach zero at that radius. Gated on `enableBeta`, so non-β content is
-untouched. Code-verified, not yet visually verified. **The CUDA side is still broken** — so
-a low-β splat rendered by `train.py` and the same splat in the web viewer no longer show the
-same footprint. Compare the two only via `beta_line_experiment.py` with `BETA_AWARE_CUTOFF`
-on, or accept that CUDA is the one that is wrong.
+backward pass, so a forward fix there was the whole job: `betaStdDev()` sizes the quad
+from β (capped at 12σ), `betaFalloffCompact()` renormalizes the kernel to reach zero at
+that radius. Gated on `enableBeta`, so non-β content is untouched. Code-verified, not yet
+visually verified.
+
+**The CUDA side is now fixed for sizing, not for renormalization** (see below) — so a
+low-β splat rendered by `train.py` and the same splat in the web viewer still don't show
+*exactly* the same footprint (CUDA truncates at the cutoff, spark renormalizes to zero
+there), even though neither one clips to a small square anymore. Compare the two via
+`scripts/beta_line_experiment.py`, or accept the small remaining difference until
+`BETA_COMPACT_SUPPORT` gets a matching `backward.cu` change.
 
 Reproduce with `scripts/beta_line_experiment.py`: N splats in a row, identical but for β.
 `output/beta_line/{before,after,negative}`. Negative β inverts the kernel outright —
 transparent core, fully opaque everywhere else, filling the whole footprint (same
 mechanism as the §1 screenshot above).
 
-### Prototype fix (forward only, OFF)
+### Fixed (2026-08-04, shipped on `2dgs_beta`)
 
-`BETA_AWARE_CUTOFF` in `cuda_rasterizer/config.h`, default **0**. Sizes the AABB from
-`beta_cutoff(β, opa)` capped at `MAX_CUTOFF 12.0`, and renormalizes the kernel to compact
-support at that same boundary so it reaches exactly zero instead of being truncated.
-Verified visually: removes the squares at every β and every camera angle.
+The footprint-sizing half of this is fixed and **on by default**: `BETA_AWARE_CUTOFF` in
+`cuda_rasterizer/config.h`, default **1**. Sizes the tile footprint from
+`beta_cutoff(β, opa)` (capped at `MAX_CUTOFF 12.0`) instead of the hardcoded 3σ.
 
-Single view (`face_on`), stock `cutoff=3.0` vs beta-aware cutoff + compact support —
-the low-β columns go from a hard-edged square to a smooth, correctly-sized disc:
+The key move that makes it training-safe without touching `backward.cu`: the beta-aware
+size only drives a new `tile_radii[]`, used solely for tiling/`duplicateWithKeys`.
+`radii[]` — the value `train.py` accumulates into `max_radii2D` and prunes on — stays the
+old beta-blind 3σ statistic, computed separately. `backward.cu` only ever gates on
+`radii[idx] > 0` and derives per-pixel gradients from `rho`, with no reference to any
+cutoff, so a differently-sized (but correctly differentiated) pixel set needed no backward
+change. Also cheaper on typical trained models — above β=2.188 the honest cutoff is
+*smaller* than stock 3.0: measured mean tile-area multiplier 0.18× on `drums_sharp` (β
+median 9.7), 0.21× on `lego_sharp`, 0.35× on `ficus`, against 2.06× on
+`stump_edge_sharpen` (β median 1.9, unbounded scene, unclamped) where the low-β tail
+dominates.
 
-![Before/after beta-aware cutoff, face-on view, β=0.25..8](beta-bug-screenshots/2.png)
+Rendered with the shipped default (`BETA_AWARE_CUTOFF=1`, `BETA_COMPACT_SUPPORT=0`), over
+`β = 1..16` — the clamped range `--beta_clamp_min/max` actually allows in training — no
+hard-edged squares anywhere in it:
 
-Holds across camera angles (`face_on`, `elev30`, `elev60`, `az35`) — the squares aren't
-an artifact of one viewing direction:
+![Shipped default over the clamped range (β>=1): smooth discs, no clipped squares](beta-bug-screenshots/4.png)
 
-![Before/after beta-aware cutoff across four camera angles](beta-bug-screenshots/3.png)
+The renormalization half is **still off, still render-only**: `BETA_COMPACT_SUPPORT`
+(the old `BETA_AWARE_CUTOFF`'s other job, split out), default **0**. Rescales the kernel
+to reach exactly zero at the cutoff (`G' = (G - G_cut) / (1 - G_cut)`) instead of just
+truncating there. Unlike the sizing fix, this one *does* change per-pixel color, so
+`backward.cu` would need to reconstruct the same renormalized kernel to stay correct —
+not done. Verified visually pre-split, before the training-safety fix separated the two
+concerns (stock `cutoff=3.0` vs cutoff **+** compact support combined):
 
-⚠️ **Do not train with it.** `backward.cu` still reconstructs the un-windowed
-`G = exp(-0.5*rho^(β/2))`, so forward and backward disagree and gradients are wrong.
+Single view (`face_on`):
 
-Cost, if it is ever finished: tile area goes as radius². On `output/stump_edge_sharpen`
-(2.6M splats, 30k, unclamped) the median β is 1.90 → c = 3.55, barely above stock, and the
-mean tile-area multiplier with the cap is **2.71×**. The cost is concentrated in the ~5%
-low-β tail, not spread evenly. Wall-clock was never measured.
+![Before/after beta-aware cutoff + compact support, face-on view, β=0.25..8](beta-bug-screenshots/2.png)
+
+Across camera angles (`face_on`, `elev30`, `elev60`, `az35`):
+
+![Before/after beta-aware cutoff + compact support across four camera angles](beta-bug-screenshots/3.png)
+
+⚠️ **Do not train with `BETA_COMPACT_SUPPORT=1`.** `backward.cu` still reconstructs the
+un-windowed `G = exp(-0.5*rho^(β/2))`, so forward and backward would disagree and
+gradients would be wrong. `BETA_AWARE_CUTOFF` alone (the shipped default) has no such
+problem.
 
 ⚠️ **`config.h` edits alone do not trigger a rebuild.** setuptools keys off `.cu`
 timestamps and does not track headers. `pip install` will report success and reuse stale
-objects. `rm -rf submodules/diff-surfel-rasterization/build` first. This also means any
-past flip of `CLAMP_AWARE_ALPHA_GRAD` that was not accompanied by a `.cu` edit may never
-have taken effect.
+objects. `rm -rf submodules/diff-surfel-rasterization/build` first (back it up rather
+than deleting if you want to compare before/after — that's how the screenshots above were
+produced). This also means any past flip of `CLAMP_AWARE_ALPHA_GRAD` or `BETA_AWARE_CUTOFF`
+that was not accompanied by a `.cu` edit may never have taken effect.
 
 ---
 
@@ -474,6 +511,99 @@ visually was also at 0.0025.
 
 ⚠️ `.pth` checkpoints store the raw tensor without the mode. Resume with the same
 `--beta_param` you trained with.
+
+---
+
+## 8d. `illegal memory access` crashes: the AABB radius overflows `int`
+
+**2026-08-04.** Fixed. Symptom is a `RuntimeError: CUDA error: an illegal memory access was
+encountered` with a traceback pointing at `point_utils.py:10`, `(view.world_view_transform.T).inverse()`.
+**That line is innocent** — it is a cuSOLVER call and therefore the first *synchronizing*
+op after the rasterizer, so it inherits an error raised asynchronously in a CUDA kernel
+launched earlier. Ignore the traceback location entirely.
+
+### The chain
+
+1. A surfel seen near edge-on gives a degenerate homography and `compute_aabb` diverges.
+   Radii of 1e7–1e9 px on a 1245×825 frame are **routine, from iteration 50 onward** — this
+   is endemic to 2DGS, not something β or this fork introduced.
+2. Normally harmless: `getRect` clamps the rectangle to the tile grid, so a large radius
+   costs nothing.
+3. Fatal when `radii[idx] = (int)radius` in `forward.cu` **overflows to negative** once
+   radius crosses `INT_MAX` (2.147e9).
+4. A negative radius inverts the rect in `getRect` — `rect_min` clamps up to `grid.x`,
+   `rect_max` clamps down to `0`.
+5. `rect_min`/`rect_max` are `uint2`, so `rect_max - rect_min` **underflows to ~4.29e9**
+   instead of 0. The `== 0` early-out does not fire, because the wrapped product is nonzero.
+6. That one splat injects billions of phantom tile instances into the prefix sum,
+   `num_rendered` comes back garbage, `BinningState` is undersized, and `duplicateWithKeys`
+   writes far out of bounds.
+
+Consequences beyond the Python traceback: the OOB writes trigger a **display driver TDR**
+(black flash), and in the worst observed case took Windows down entirely. It looks exactly
+like a hardware fault and is not one — do not go chasing PSU, undervolt, or VRAM temps.
+
+### Why it is intermittent
+
+It needs one unlucky splat to cross `INT_MAX` in one particular frame, so the same command
+can run 30k clean and then die at 4860. Bigger scenes fail more: mipnerf360 crashed
+repeatedly while nerf_synthetic never did, because 800×800 with ~300k splats rarely produces
+an extreme enough projection. **Failure to reproduce proves nothing here.**
+
+### Diagnosing it
+
+`DIAG_TILES=1` in `train.py` (off by default, free when unset) prints per-iteration
+`r_max` / `n_neg` / tile-instance totals from the returned `radii`. The signature is
+`r_max` climbing through a fraction of `INT_MAX` in the iterations before the crash:
+
+```
+[DIAG 5378] *** NEGATIVE/NEAR-OVERFLOW RADIUS *** max=1122287744 (0.52x INT_MAX)
+[DIAG 5479] *** NEGATIVE/NEAR-OVERFLOW RADIUS *** max=1694976256 (0.79x INT_MAX)
+[DIAG 5525] *** NEGATIVE/NEAR-OVERFLOW RADIUS *** max=1902731392 (0.89x INT_MAX)
+                                          <- crash at 5580
+```
+
+`n_neg` stays 0 even at the crash: the iteration that finally crosses is the one that dies,
+so Python never receives its `radii`. Use `PYTHONUNBUFFERED=1` — `tqdm.write` goes to
+block-buffered stdout when redirected, and a TDR loses the buffer.
+
+⚠️ **Tile-instance overflow was investigated and is NOT the cause.** `num_rendered` really
+is a signed `int` read from a `uint32` sum, so >2^31 instances would corrupt it — but
+measured peak on stump is 8.1e6, **0.4% of the threshold**. Do not re-run this analysis.
+
+### The fix
+
+`forward.cu` `preprocessCUDA`, before the cast:
+
+```cpp
+if (!isfinite(radius) || radius <= 0.0f) return;
+radius = min(radius, (float)max(W, H));
+```
+
+plus signed rect arithmetic (`int rect_w/rect_h`, early-out on `<= 0`) feeding
+`tiles_touched`, and a `num_rendered < 0` throw in `rasterizer_impl.cu` as a loud backstop
+instead of silent corruption.
+
+**Not purely behaviour-preserving.** The clamp changes nothing — `getRect` clamped anyway —
+but the `isfinite` guard *culls* NaN-extent splats that were previously painted across their
+whole clamped rectangle. Measured tile instances at iter 50 halved (2,047,267 → 956,481).
+Those splats were rendering as full-frame blocky garbage, so this is plausibly a fix for the
+giant-splat artifact too, but that is **not verified** — every pre-fix mipnerf360 run crashed,
+so there is no completed baseline to compare quality against.
+
+Verified: stump `images_4` 30k clean, `r_max` pinned at 1245 = `max(W,H)` for the whole run,
+zero warnings, PSNR 27.95, `output/stump_fixed`. Pre-fix binary backed up at
+`~/rasterizer_backup_2026-08-04/`.
+
+⚠️ That run was built with `CLAMP_AWARE_ALPHA_GRAD 1`, before the revert to 0 later the same
+day (`d4c1162`). The radius fix is independent of that flag, so the crash fix carries over —
+but **the 27.95 PSNR was measured under flag = 1** and is not a baseline for the current
+build. There is still no pre-fix mipnerf360 baseline at any flag value, because every
+pre-fix run crashed.
+
+⚠️ Rebuild with `rm -rf submodules/diff-surfel-rasterization/build` and
+`pip install --no-build-isolation ...` — see §8b on headers, and note that plain
+`pip install` fails outright because the isolated build env has no `torch`.
 
 ---
 

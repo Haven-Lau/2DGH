@@ -32,10 +32,14 @@ the way through the real training/rendering pipeline, not just prototyped:
   backward kernels evaluate and backprop through β
   (`cuda_rasterizer/forward.cu:401` and friends: `alpha = opacity * exp(-0.5 *
   rho^(beta/2))`). Committed in the submodule (`5b50d96`, "Add learnable
-  per-Gaussian shape exponent (beta) and Hermite kernel support"), plus a
-  follow-up commit adding the `CLAMP_AWARE_ALPHA_GRAD` / `BETA_AWARE_CUTOFF`
-  toggles in `config.h` (both off by default on this branch — see §8b/§4 of
-  [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) for why).
+  per-Gaussian shape exponent (beta) and Hermite kernel support"), plus
+  follow-up commits adding three `config.h` toggles: `CLAMP_AWARE_ALPHA_GRAD`
+  (off — measured zero effect), `BETA_AWARE_CUTOFF` (**on** — sizes the tile
+  footprint from the real β-dependent cutoff instead of a beta=2-only
+  hardcoded 3σ, training-safe), `BETA_COMPACT_SUPPORT` (off — the
+  render-only kernel renormalization `BETA_AWARE_CUTOFF` used to also do;
+  needs a `backward.cu` change before it's trainable). See §8b of
+  [`SPLAT_ARTIFACT_FINDINGS.md`](SPLAT_ARTIFACT_FINDINGS.md) for why.
 - [`scene/gaussian_model.py`](scene/gaussian_model.py) — `_beta` added as a
   full optimizable parameter: init, densify/split/clone, prune, PLY save/load
   (with a backward-compatible default of `2.0` for PLYs with no `beta`
