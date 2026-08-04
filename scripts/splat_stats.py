@@ -18,14 +18,19 @@ From those:
     support_i    number of views it meaningfully contributes to. Low support + large
                  extent = unconstrained in every direction those views don't cover.
 
-Usage:
-    python splat_stats.py -m output/ship_eval_control --iteration 30000 --split test
-    python splat_stats.py -m output/ship_eval_control --split test --save stats.npz
+Usage (from the repo root):
+    python scripts/splat_stats.py -m output/ship_eval_control --iteration 30000 --split test
+    python scripts/splat_stats.py -m output/ship_eval_control --split test --save stats.npz
 """
 
+import os
+import sys
 import torch
 import numpy as np
 from argparse import ArgumentParser
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from scene import Scene, GaussianModel
 from gaussian_renderer import render
 from arguments import ModelParams, PipelineParams, get_combined_args

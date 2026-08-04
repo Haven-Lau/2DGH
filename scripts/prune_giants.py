@@ -3,8 +3,8 @@
 Nothing prunes after densify_until_iter, so late-training checkpoints accumulate
 enormous high-aspect-ratio surfels. This removes them post hoc.
 
-    python prune_giants.py output/ship_beta_0-04_0-25/point_cloud/iteration_30000/point_cloud.ply
-    python prune_giants.py <ply> --size-factor 0.1 --aniso 50 --out cleaned.ply
+    python scripts/prune_giants.py output/ship_beta_0-04_0-25/point_cloud/iteration_30000/point_cloud.ply
+    python scripts/prune_giants.py <ply> --size-factor 0.1 --aniso 50 --out cleaned.ply
 
 Scene extent is read from the run's cameras.json (same definition training uses), so
 point at a PLY inside an output folder and the thresholds match the training-time cull.

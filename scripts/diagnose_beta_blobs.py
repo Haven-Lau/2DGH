@@ -5,9 +5,9 @@ Reads point_cloud.ply checkpoints straight from an output folder and asks:
   2. Do the biggest splats carry anomalous beta?
   3. Does the population grow after densify_until_iter, when nothing prunes?
 
-Usage:
-    python diagnose_beta_blobs.py output/ship_beta_0-04_0-25 [more folders...]
-    python diagnose_beta_blobs.py output/*beta*
+Usage (from the repo root):
+    python scripts/diagnose_beta_blobs.py output/ship_beta_0-04_0-25 [more folders...]
+    python scripts/diagnose_beta_blobs.py output/*beta*
 """
 
 import os

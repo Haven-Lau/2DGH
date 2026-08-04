@@ -11,8 +11,8 @@ training data path recorded in cfg_args, in case the recordings dir has moved.
 Ranks over the held-out test split (--eval runs). If the model has no test split
 (trained without --eval), falls back to all views and prints a warning.
 
-Usage:
-    python render_worst_sbs.py \
+Usage (from the repo root):
+    python scripts/render_worst_sbs.py \
         --ply output/lego_test/point_cloud/iteration_20000/point_cloud.ply \
         --source_path /home/nero/code/real-ty/recordings/nerf_synthetic/lego \
         --psnr --ssim -n 5 --outdir worst_sbs/lego_test_20k
@@ -22,7 +22,9 @@ import sys
 import json
 import argparse
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vendor"))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _REPO_ROOT)
+sys.path.insert(0, os.path.join(_REPO_ROOT, "_vendor"))
 
 import numpy as np
 import torch

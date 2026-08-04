@@ -10,16 +10,19 @@ cutoff that ignores beta (forward.cu, compute_aabb / getRect). Only the fill
 inside that footprint depends on beta. Low beta therefore paints the whole
 tile rectangle and is truncated at its edge.
 
-    python beta_line_experiment.py --outdir output/beta_line/before
+    python scripts/beta_line_experiment.py --outdir output/beta_line/before
 """
 
 import os
+import sys
 import math
 from argparse import ArgumentParser
 
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scene.gaussian_model import GaussianModel
 from scene.cameras import MiniCam

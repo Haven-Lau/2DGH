@@ -5,14 +5,18 @@ A rule is only deployable if it can be evaluated during training, so every rule 
 reads stats_train.npz. The scoring reads the test cameras, which is exactly the
 information a rule is not allowed to use.
 
-    python validate_prune_rule.py -m output/eval_sweep/lego
-    python validate_prune_rule.py -m output/eval_sweep/lego --iteration 30000
+    python scripts/validate_prune_rule.py -m output/eval_sweep/lego
+    python scripts/validate_prune_rule.py -m output/eval_sweep/lego --iteration 30000
 """
 
 import os
+import sys
 import torch
 import numpy as np
 from argparse import ArgumentParser
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from scene import Scene, GaussianModel
 from gaussian_renderer import render
 from arguments import ModelParams, PipelineParams, get_combined_args
